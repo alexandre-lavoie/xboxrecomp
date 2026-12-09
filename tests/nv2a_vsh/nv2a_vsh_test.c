@@ -87,6 +87,18 @@ int main(void)
             puts("FAIL: state launch must update constants and preserve the draw entry");
             return 1;
         }
+        nv2a_vsh_set_constant(59, c59);
+    }
+
+    /* A position written in part: z is 0 and w 1. */
+    i0[3] = (i0[3] & ~(0xFu << 12)) | (0xCu << 12);
+    nv2a_vsh_set_instruction(0, i0);
+    if (!nv2a_vsh_run((const float (*)[4])in, &o)
+        || fabsf(o.pos[0] - 640) > 1e-3f || fabsf(o.pos[1] - 120) > 1e-3f
+        || o.pos[2] != 0.0f || o.pos[3] != 1.0f) {
+        printf("FAIL: pos %g %g %g %g, want 640 120 0 1\n",
+               o.pos[0], o.pos[1], o.pos[2], o.pos[3]);
+        return 1;
     }
 
     /* The colour outputs are clamped to 0..1, as the NV2A does before it
