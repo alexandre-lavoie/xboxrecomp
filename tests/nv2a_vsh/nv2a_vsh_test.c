@@ -64,6 +64,31 @@ int main(void)
         return 1;
     }
 
+    /* LAUNCH_TRANSFORM_PROGRAM uses its own entry point and can write
+     * constants even when the regular drawing program cannot. */
+    {
+        uint32_t state[4] = {0};
+        const float input[4] = { -2, 5, 7, 3 };
+        const float *c;
+
+        state[1] = 1u << 21;                    /* mov c[59], v0 */
+        src(state, 0, V, 0, XYZW);
+        state[3] = (0xFu << 12) | (59u << 3) | 1u;
+        nv2a_vsh_set_instruction(60, state);
+        if (!nv2a_vsh_launch_state(60, input)) {
+            puts("FAIL: vertex state program did not run");
+            return 1;
+        }
+        c = nv2a_vsh_constant(59);
+        if (c[0] != -2 || c[1] != 5 || c[2] != 7 || c[3] != 3 ||
+            !nv2a_vsh_run((const float (*)[4])in, &o) ||
+            fabsf(o.pos[0] - 158) > 1e-3f || fabsf(o.pos[1] + 55) > 1e-3f ||
+            fabsf(o.pos[2] - 132) > 1e-3f || o.pos[3] != 2.0f) {
+            puts("FAIL: state launch must update constants and preserve the draw entry");
+            return 1;
+        }
+    }
+
     /* The colour outputs are clamped to 0..1, as the NV2A does before it
      * interpolates them: mov oD0, c[0] / mov oD1, -c[0] with c[0] out of
      * range. Lighting programs push oD0 well above 1, and unclamped every

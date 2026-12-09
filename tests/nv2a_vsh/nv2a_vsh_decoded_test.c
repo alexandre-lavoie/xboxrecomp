@@ -66,7 +66,7 @@ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
 
     memset(&a, 0xA5, sizeof a);
     memset(&b, 0xA5, sizeof b);
-    ra = vsh_run_fields(in, &a);
+    ra = vsh_run_fields(in, &a, s_start_slot, s_cxt_write != 0);
     rb = vsh_run_decoded(in, &b);
     if (ra != rb || (ra && memcmp(&a, &b, sizeof a) != 0)) {
         printf("FAIL (%s): fields %d pos %g %g %g %g, decoded %d pos %g %g %g %g\n",
@@ -164,7 +164,7 @@ int main(void)
         t0 = now_s();
         for (i = 0; i < n; i++) {
             in[0][0] = (float)(i & 255);
-            vsh_run_fields(in, &o);
+            vsh_run_fields(in, &o, s_start_slot, s_cxt_write != 0);
             sink += o.pos[0];
         }
         tf = now_s() - t0;

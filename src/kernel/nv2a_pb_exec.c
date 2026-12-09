@@ -381,6 +381,7 @@ static float reg_f(uint32_t method)
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
 static uint32_t s_sem_va;
+static float s_xf_state_input[4];
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
 
 /* Unhandled methods, ranked. The interesting output is not that something was
@@ -4601,6 +4602,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     }
 
     /* Vertex programs and their constants: forwarded as they arrive. */
+    case 0x1E80: case 0x1E84: case 0x1E88: case 0x1E8C: /* TRANSFORM_DATA */
+        memcpy(&s_xf_state_input[(method - 0x1E80) / 4], &param, 4);
+        break;
+    case 0x1E90:                                  /* LAUNCH_TRANSFORM_PROGRAM */
+        nv2a_vsh_launch_state(param, s_xf_state_input);
+        break;
     case 0x1E94:                                  /* TRANSFORM_EXECUTION_MODE */
         s_gpu.xf_mode = param;
         break;

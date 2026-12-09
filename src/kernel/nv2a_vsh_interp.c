@@ -585,7 +585,15 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
     return 0;
 }
 
-static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out,
+                          uint32_t start, int context_write);
+
+int nv2a_vsh_launch_state(uint32_t slot, const float v0[4])
+{
+    float in[NV2A_VSH_INPUTS][4] = {{0}};
+    memcpy(in[0], v0, sizeof in[0]);
+    return vsh_run_fields((const float (*)[4])in, NULL, slot, 1);
+}
 
 int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
@@ -607,7 +615,7 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         static unsigned long long checked;
         static unsigned told;
         Nv2aVshOutput ref;
-        int r1 = vsh_run_fields(in, &ref);
+        int r1 = vsh_run_fields(in, &ref, s_start_slot, s_cxt_write != 0);
         int r2 = vsh_run_decoded(in, out);
 
         if (r1 != r2 || (r1 && memcmp(&ref, out, sizeof ref) != 0)) {
@@ -624,10 +632,11 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
             fprintf(stderr, "[VSH-CHECK] %llu runs identical\n", checked);
         return r2;
     }
-    return vsh_run_fields(in, out);
+    return vsh_run_fields(in, out, s_start_slot, s_cxt_write != 0);
 }
 
-static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out,
+                          uint32_t start, int context_write)
 {
     static int dump = -1;
     static uint32_t dumped[16];
@@ -643,7 +652,7 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         /* By content: titles reload different programs into the same slot. */
         uint32_t h = 2166136261u, t;
         int i, seen = 0;
-        for (t = s_start_slot; t < NV2A_VSH_SLOTS; t++) {
+        for (t = start; t < NV2A_VSH_SLOTS; t++) {
             for (i = 0; i < 4; i++)
                 h = (h ^ s_program[t][i]) * 16777619u;
             if (field(s_program[t], 3, 0, 1))
@@ -653,13 +662,13 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
             if (dumped[i] == h) seen = 1;
         if (!seen) {
             dumped[ndumped++] = h;
-            dump_program(s_start_slot);
+            dump_program(start);
         }
     }
 
     vsh_init_regs(temp, &opos, outregs);
 
-    for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
+    for (s = start; s < NV2A_VSH_SLOTS; s++) {
         const uint32_t *ins = s_program[s];
         uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
         uint32_t mac_mask = field(ins, 3, 24, 4), ilu_mask = field(ins, 3, 16, 4);
@@ -692,7 +701,7 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
+                if (context_write && oaddr < NV2A_VSH_CONSTANTS)
                     write_masked(s_const[oaddr], src, omask);
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
@@ -701,7 +710,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
             }
         }
         if (field(ins, 3, 0, 1)) {
-            vsh_finish(out, &opos, outregs);
+            if (out)
+                vsh_finish(out, &opos, outregs);
             return 1;
         }
     }
