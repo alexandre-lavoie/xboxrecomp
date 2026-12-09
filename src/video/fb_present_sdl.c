@@ -384,6 +384,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
+    int display_h;
 
     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
      * into an SDL_QUIT that a headless run never reads. Set before the
@@ -398,6 +399,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     scale = e ? atoi(e) : 2;
     if (scale < 1 || scale > 8)
         scale = 2;
+    /* Xbox widescreen is anamorphic: RAM and movie scanout are still 640x480. */
+    e = getenv("RECOMP_VIDEO_WIDESCREEN");
+    display_h = e && !strcmp(e, "1") ? FB_W * 9 / 16 : FB_H;
+    const SDL_Rect movie_rect = { ((int)FB_W - display_h * 4 / 3) / 2, 0,
+                                 display_h * 4 / 3, display_h };
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
@@ -411,7 +417,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           (int)FB_W * scale, (int)FB_H * scale,
+                           (int)FB_W * scale, display_h * scale,
                            window_flags);
     ren = win ? SDL_CreateRenderer(win, -1,
                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
@@ -424,13 +430,13 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
         return guest_main();
     }
-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+    SDL_RenderSetLogicalSize(ren, (int)FB_W, display_h);
     {
         SDL_RendererInfo ri;
         if (SDL_GetRendererInfo(ren, &ri) == 0)
             fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u, SDL %s renderer,"
                     " vsync %s); guest runs on a pthread\n",
-                    FB_W, FB_H, ri.name, vsync ? "on" : "off");
+                    FB_W, (unsigned)display_h, ri.name, vsync ? "on" : "off");
     }
 
     s_guest_done_event = SDL_RegisterEvents(2);
@@ -555,7 +561,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);
             if (tex)
-                SDL_RenderCopy(ren, tex, NULL, NULL);
+                SDL_RenderCopy(ren, tex, NULL, has_overlay ? &movie_rect : NULL);
             SDL_RenderPresent(ren);
         }
 
