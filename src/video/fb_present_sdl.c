@@ -93,9 +93,8 @@ int xbox_FramebufferWindowGetDesktopSize(unsigned *width, unsigned *height)
 
 /* PVIDEO does not submit framebuffer flips. Poll its two overlay banks from
  * the SDL main thread, copy a complete YUY2 frame, and clear the consumed bit
- * just as scanout hardware does. The Windows presenter gets the same behavior
- * through nv2a_hook_pvideo_snapshot/consume; POSIX titles write the plain
- * mapped aperture directly. */
+ * just as scanout hardware does. POSIX titles write the plain mapped
+ * aperture directly; Windows can also route writes through the MMIO hook. */
 static uint32_t *s_pvideo_rgb;
 static int s_pvideo_bank = -1; /* bank of the cached frame, or no overlay */
 

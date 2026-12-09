@@ -20,7 +20,6 @@
 #include <windows.h>
 #include <xaudio2.h>
 
-#pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
 
 #define XA2_SAMPLE_RATE   48000

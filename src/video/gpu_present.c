@@ -186,7 +186,8 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
 /* Returns 0 when nothing was shown: the window is occluded or the display
  * is off, and Present does not wait for vsync then -- the caller must pace
  * itself instead of spinning. The pixels are read before this returns. */
-int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height)
+int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height,
+                      uint32_t aspect_w, uint32_t aspect_h)
 {
     static const float black[4] = {0, 0, 0, 1};
     D3D11_VIEWPORT vp;
@@ -218,10 +219,10 @@ int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height)
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_rtv, NULL);
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_rtv, black);
     /* The largest rectangle of the frame's shape that fits, centred. */
-    sx = (float)s_bw / (float)s_w;
-    sy = (float)s_bh / (float)s_h;
-    vp.Width = (float)s_w * (sx < sy ? sx : sy);
-    vp.Height = (float)s_h * (sx < sy ? sx : sy);
+    sx = (float)s_bw / (float)aspect_w;
+    sy = (float)s_bh / (float)aspect_h;
+    vp.Width = (float)aspect_w * (sx < sy ? sx : sy);
+    vp.Height = (float)aspect_h * (sx < sy ? sx : sy);
     vp.TopLeftX = ((float)s_bw - vp.Width) * 0.5f;
     vp.TopLeftY = ((float)s_bh - vp.Height) * 0.5f;
     vp.MinDepth = 0; vp.MaxDepth = 1;
