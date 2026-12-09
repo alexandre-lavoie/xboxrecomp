@@ -437,10 +437,8 @@ RECOMP_TLS uint32_t g_xbox_kernel_caller;
  *   PXBOX_SYSTEM_ROUTINE StartRoutine  // arg9: Xbox function pointer
  * )
  *
- * For static recompilation, we don't create a real thread.
- * Instead we call the StartRoutine synchronously via RECOMP_ICALL.
- * This is correct because on Xbox, the entry point creates a system
- * thread and returns, and the thread runs the actual game.
+ * The first nonsuspended thread may run inline to drive the game. Workers
+ * run on host threads and must honor the requested initial suspend state.
  */
 static int g_thread_call_count = 0;
 
@@ -769,7 +767,8 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
-                                  uint32_t obj_va, uint32_t tls_size)
+                                  uint32_t obj_va, uint32_t tls_size,
+                                  DWORD creation_flags)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
     HANDLE th;
@@ -779,7 +778,7 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
     s->obj_va = obj_va;
     s->tls_size = tls_size;
 
-    th = CreateThread(NULL, 0, bridge_thread_main, s, 0, NULL);
+    th = CreateThread(NULL, 0, bridge_thread_main, s, creation_flags, NULL);
     if (!th) free(s);
     /* Record the game thread so a host-tick-driven title's watchdog can sample
      * it via xbox_thread_debug_handle. Harmless for default-model titles: they
@@ -794,13 +793,15 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
  * of the host thread handle, which is what KeWaitForSingleObject waits on. */
 static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
                                         uint32_t ctx2, uint32_t stack_top,
-                                        uint32_t handle_va, uint32_t tls_size)
+                                        uint32_t handle_va, uint32_t tls_size,
+                                        DWORD creation_flags)
 {
     uint32_t obj = thobj_alloc();
     HANDLE th, shadow = NULL;
 
     thobj_ref(obj);
-    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
+    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size,
+                             creation_flags);
     if (!th) {
         thobj_unref(obj);   /* the thread's own: it never ran */
     } else {
@@ -837,11 +838,12 @@ static void bridge_PsCreateSystemThreadEx(void)
     uint32_t tls_size        = STACK_ARG(3);
     uint32_t start_context1  = STACK_ARG(5);
     uint32_t start_context2  = STACK_ARG(6);
+    DWORD creation_flags    = (uint8_t)STACK_ARG(7) ? CREATE_SUSPENDED : 0;
     uint32_t start_routine   = STACK_ARG(9);
-    /* In SPAWN mode there is no privileged "first call": every thread is real,
-     * so the entry can return. In INLINE mode the first call runs the game. */
-    int is_first_call = (g_thread_mode == XBOX_THREAD_MODE_INLINE)
-                        && (g_thread_call_count == 0);
+    /* A suspended thread must return a handle before its entry point runs,
+     * even as the first call in INLINE mode. */
+    int run_main_inline = (g_thread_mode == XBOX_THREAD_MODE_INLINE)
+                          && (g_thread_call_count == 0) && !creation_flags;
     g_thread_call_count++;
 
     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X\n",
@@ -850,7 +852,7 @@ static void bridge_PsCreateSystemThreadEx(void)
 
     /* Write a fake handle to the output pointer */
     if (xbox_handle_ptr) {
-        BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;  /* fake handle */
+        BRIDGE_MEM32(xbox_handle_ptr) = creation_flags ? 0 : 0xBEEF0001;
     }
 
     /* Call the start routine synchronously through the recomp dispatch.
@@ -868,7 +870,7 @@ static void bridge_PsCreateSystemThreadEx(void)
         recomp_func_t fn = recomp_lookup(start_routine);
         if (!fn) fn = recomp_lookup_manual(start_routine);
         if (fn) {
-            if (is_first_call) {
+            if (run_main_inline) {
                 /* Main game thread: run directly, inheriting register state */
                 /* Its TLS too: the stack is already in use, so the block
                  * comes from the heap, and the main TIB's fs:[0x28] object
@@ -925,7 +927,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                 const char *inline_workers = getenv("RECOMP_WORKERS");
                 uint32_t stack_top;
 
-                if (inline_workers && !strcmp(inline_workers, "inline")) {
+                if (!creation_flags && inline_workers && !strcmp(inline_workers, "inline")) {
                     fprintf(stderr, "  [KERNEL] RECOMP_WORKERS=inline: running "
                             "worker 0x%08X on this thread\n", start_routine);
                     fflush(stderr);
@@ -936,15 +938,25 @@ static void bridge_PsCreateSystemThreadEx(void)
                 stack_top = xbox_AllocThreadStack();
 
                 if (!stack_top) {
+                    if (creation_flags) {
+                        g_eax = STATUS_INSUFFICIENT_RESOURCES;
+                        return;
+                    }
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: out of "
                             "thread stacks, running worker 0x%08X inline\n",
                             start_routine);
                     fflush(stderr);
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
-                    bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr,
-                                              tls_size);
+                    if (!bridge_spawn_guest_thread(fn, start_context1, start_context2,
+                                                   stack_top, xbox_handle_ptr,
+                                                   tls_size, creation_flags)) {
+                        xbox_FreeThreadStack(stack_top);
+                        if (xbox_handle_ptr)
+                            BRIDGE_MEM32(xbox_handle_ptr) = 0;
+                        g_eax = STATUS_INSUFFICIENT_RESOURCES;
+                        return;
+                    }
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
@@ -9330,7 +9342,7 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr, 0);
+                                              stack_top, xbox_handle_ptr, 0, 0);
                 }
             }
         } else {

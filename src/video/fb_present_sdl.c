@@ -77,6 +77,7 @@ static Uint32          s_frame_event;        /* wakes the main loop */
 static volatile int    s_wake_pending;
 static volatile int    s_in_present;         /* executor inside Present */
 static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
+static uint32_t          s_fb_aa_sy = 1;      /* flip writer only */
 
 /* PVIDEO does not submit framebuffer flips. Poll its two overlay banks from
  * the SDL main thread, copy a complete YUY2 frame, and clear the consumed bit
@@ -84,7 +85,7 @@ static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
  * through nv2a_hook_pvideo_snapshot/consume; POSIX titles write the plain
  * mapped aperture directly. */
 static uint32_t *s_pvideo_rgb;
-static int s_pvideo_active;
+static int s_pvideo_bank = -1; /* bank of the cached frame, or no overlay */
 
 static int pvideo_poll(void)
 {
@@ -97,13 +98,16 @@ static int pvideo_poll(void)
     for (i = 0; i < 0x1000 / 4; i++)
         regs[i] = mapped[i];
 
-    if ((regs[NV_PVIDEO_STOP / 4] & 1u) ||
-        (s_pvideo_active &&
-         regs[NV_PVIDEO_SIZE_IN / 4] == UINT32_MAX &&
-         regs[(NV_PVIDEO_SIZE_IN + 4) / 4] == UINT32_MAX)) {
-        s_pvideo_active = 0;
+    if (regs[NV_PVIDEO_STOP / 4] & 1u) {
+        s_pvideo_bank = -1;
         return 0;
     }
+
+    /* The MMIO worker may acknowledge STOP before we poll. D3D then
+     * invalidates the bank it used; an unused bank may never be touched. */
+    if (s_pvideo_bank >= 0 &&
+        regs[NV_PVIDEO_SIZE_IN / 4 + s_pvideo_bank] == UINT32_MAX)
+        s_pvideo_bank = -1;
 
     for (bank = 0; bank < 2; bank++) {
         uint32_t bit = 1u << (bank * 4u);
@@ -126,19 +130,19 @@ static int pvideo_poll(void)
             s_pvideo_rgb = (uint32_t *)calloc((size_t)FB_W * FB_H,
                                               sizeof(uint32_t));
             if (!s_pvideo_rgb)
-                return s_pvideo_active;
+                return s_pvideo_bank >= 0;
         }
         source = (const uint8_t *)((uintptr_t)(0x80000000u + (uint32_t)physical)
                                    + xbox_GetMemoryOffset());
         if (pvideo_scanout(regs, source, (size_t)bytes, s_pvideo_rgb,
                            FB_W, FB_H, bank)) {
-            s_pvideo_active = 1;
+            s_pvideo_bank = (int)bank;
             /* Preserve a concurrently submitted bank while returning this one. */
             __atomic_fetch_and(&mapped[NV_PVIDEO_BUFFER / 4], ~bit,
                                __ATOMIC_SEQ_CST);
         }
     }
-    return s_pvideo_active;
+    return s_pvideo_bank >= 0;
 }
 
 /* Counted at the flip, read once a second for the title bar. */
@@ -159,9 +163,10 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
         s_fb_pitch = pitch;
 }
 
-/* ponytail: the SDL window shows the surface unscaled; 2x2 anti-aliased
- * surfaces (#162) come through at twice the height until it honours this. */
-void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+void xbox_FramebufferWindowSetAA(uint32_t sy)
+{
+    s_fb_aa_sy = sy == 2 ? 2 : 1;
+}
 
 /* The window is opened by xbox_HostWindowMain, on the main thread. */
 void xbox_FramebufferWindowStart(void) {}
@@ -196,7 +201,8 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
 {
     struct fb_slot *s = &s_slot[s_back];
     const uint8_t *src;
-    uint32_t bpp = pitch / FB_W, y;
+    uint32_t source_bpp = pitch / FB_W, y;
+    uint32_t bpp = source_bpp == 8 ? 4 : source_bpp;
     size_t need;
 
     if (bpp != 2 && bpp != 4)
@@ -210,9 +216,18 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
         s->cap = need;
     }
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
-    for (y = 0; y < FB_H; y++)
-        memcpy(s->px + (size_t)y * FB_W * bpp, src + (size_t)y * pitch,
-               (size_t)FB_W * bpp);
+    for (y = 0; y < FB_H; y++) {
+        uint8_t *dst = s->px + (size_t)y * FB_W * bpp;
+        if (source_bpp == 8) {
+            /* 2x-wide XRGB8888, not eight-byte pixels. Pick one sample
+             * per pixel, matching the Win32 presenter. */
+            const uint8_t *row = src + (size_t)y * pitch * s_fb_aa_sy;
+            for (uint32_t x = 0; x < FB_W; x++)
+                memcpy(dst + x * 4, row + x * 8, 4);
+        } else {
+            memcpy(dst, src + (size_t)y * pitch, (size_t)FB_W * bpp);
+        }
+    }
     publish(bpp);
 }
 
@@ -453,7 +468,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         }
         pthread_mutex_unlock(&s_lock);
 
-        if (seq != shown_seq) {
+        int had_overlay = s_pvideo_bank >= 0;
+        int has_overlay = pvideo_poll();
+
+        /* The SDL texture held the overlay, so restore the most recent
+         * framebuffer even if no new flip arrived on this iteration. */
+        if (seq != shown_seq || (had_overlay && !has_overlay && seq)) {
             shown_seq = seq;
             px = s_slot[s_front].px;
             bpp = s_slot[s_front].bpp;
@@ -465,10 +485,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             if (bpp == 2 || bpp == 4)
                 px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
         }
-        if (pvideo_poll()) {
+        if (has_overlay) {
             px = (const uint8_t *)s_pvideo_rgb;
             bpp = 4;
             pitch = FB_W * 4;
+        } else if (had_overlay && !px && tex) {
+            SDL_DestroyTexture(tex);
+            tex = NULL;
+            dirty = 1;
         }
         if (px) {
             if (!tex || bpp != tex_bpp) {
@@ -524,7 +548,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         SDL_DestroyTexture(tex);
     free(s_pvideo_rgb);
     s_pvideo_rgb = NULL;
-    s_pvideo_active = 0;
+    s_pvideo_bank = -1;
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     if (!xbox_InputAnyOpen())

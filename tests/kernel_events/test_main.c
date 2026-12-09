@@ -27,23 +27,39 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Provided by the generated title; this harness has none. */
+/* Stand-in for a recompiled guest thread's entry point. */
 typedef void (*recomp_func_t)(void);
+#define WORKER_VA 0x11000u
+static HANDLE worker_started;
+
+static void worker_entry(void)
+{
+    SetEvent(worker_started);
+}
+
 recomp_func_t recomp_lookup(uint32_t xbox_va);
-recomp_func_t recomp_lookup(uint32_t xbox_va) { (void)xbox_va; return NULL; }
+recomp_func_t recomp_lookup(uint32_t xbox_va)
+{
+    return xbox_va == WORKER_VA ? worker_entry : NULL;
+}
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return NULL; }
 
 extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
 
-enum { S_SET, S_WAIT, S_RESET, S_MULTI, S_INIT, N_SLOTS };
+enum { S_SET, S_WAIT, S_RESET, S_MULTI, S_INIT, S_CREATE_THREAD, S_RESUME,
+       S_WAIT_THREAD, S_CLOSE, N_SLOTS };
 static const uint32_t ORD[N_SLOTS] = {
     145,   /* KeSetEvent */
     159,   /* KeWaitForSingleObject */
     138,   /* KeResetEvent */
     158,   /* KeWaitForMultipleObjects */
     108,   /* KeInitializeEvent */
+    255,   /* PsCreateSystemThreadEx */
+    224,   /* NtResumeThread */
+    234,   /* NtWaitForSingleObjectEx */
+    187,   /* NtClose */
 };
 
 #define STATUS_TIMEOUT 0x00000102u
@@ -134,6 +150,43 @@ static void ke_init(uint32_t va)
     call(S_INIT, 3, args);
 }
 
+static void check_suspended_worker(void)
+{
+    uint32_t out = scratch + 0x3800;
+    uint32_t prev = out + 4;
+    uint32_t timeout = out + 8;
+    uint32_t create[10] = {out, 0, 0, 0, 0, 0, 0, 1, 0, WORKER_VA};
+
+    worker_started = CreateEventA(NULL, TRUE, FALSE, NULL);
+    check(worker_started != NULL, "allocated worker entry signal", NULL);
+    if (!worker_started)
+        return;
+
+    *G(out) = 0;
+    uint32_t st = call(S_CREATE_THREAD, 10, create);
+    uint32_t token = *G(out);
+    check(st == 0 && token && token != 0xBEEF0001u,
+          "creating a suspended thread returns a real guest handle", NULL);
+    check(WaitForSingleObject(worker_started, 50) == WAIT_TIMEOUT,
+          "guest thread entry does not run before resume", NULL);
+    if (st == 0 && token && token != 0xBEEF0001u) {
+        uint32_t resume[] = {token, prev};
+        uint32_t wait[] = {token, 0, 0, timeout};
+        int64_t interval = -20000000; /* bounded two-second join */
+
+        *G(prev) = 0;
+        st = call(S_RESUME, 2, resume);
+        check(st == 0 && *G(prev) == 1, "resume reports one suspend level", NULL);
+        memcpy(G(timeout), &interval, sizeof interval);
+        st = call(S_WAIT_THREAD, 4, wait);
+        check(st == 0, "resumed guest thread exits", NULL);
+        check(WaitForSingleObject(worker_started, 0) == WAIT_OBJECT_0,
+              "guest thread entry ran after resume", NULL);
+        call(S_CLOSE, 1, &token);
+    }
+    CloseHandle(worker_started);
+}
+
 static unsigned char *load_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
@@ -176,6 +229,8 @@ int main(int argc, char **argv)
 #else
     if (on) setenv("RECOMP_TITLE_KEVENTS", "1", 1);
     else    unsetenv("RECOMP_TITLE_KEVENTS");
+    /* The worker's kernel object lives in the contiguous window. */
+    setenv("RECOMP_EXT_VMA", "1", 1);
 #endif
 
     xbe = load_file(path, &xbe_len);
@@ -295,6 +350,7 @@ int main(int argc, char **argv)
               "mixed header and explicitly initialized event resolves", NULL);
     }
 
+    check_suspended_worker();
     xbox_MemoryLayoutShutdown();
     free(xbe);
     printf("\n%d failure(s)\n", failures);
