@@ -76,6 +76,14 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws);
  * or the window is closed (the process exits). Otherwise, or headless, it
  * just calls guest_main. */
 int  xbox_HostWindowMain(int (*guest_main)(void));
+
+/* Optional host scanout readback on the flip thread. Write a tightly packed
+ * XRGB8888 frame at twice the native width and height and return nonzero,
+ * or return zero to present guest RAM as usual. Pass NULL to unregister. */
+typedef int (*XboxFramebufferReadback2x)(uint32_t va, uint32_t pitch,
+                                        unsigned width, unsigned height,
+                                        uint32_t *pixels);
+void xbox_FramebufferWindowSetReadback2x(XboxFramebufferReadback2x readback);
 #endif
 
 #endif /* BURNOUT3_VIDEO_PLAYER_H */

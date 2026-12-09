@@ -25,6 +25,7 @@
  * format is the GDI window's: 640x480, bpp from pitch / 640, 2 = R5G6B5,
  * 4 = X8R8G8B8. Before the first flip the window reads the AvSetDisplayMode
  * surface directly, as the GDI window does, for a title that never flips.
+ * An optional host renderer can supply a 2x frame instead of the RAM copy.
  *
  * Closing the window ends the process: the window owns the main thread, and
  * lifted code cannot be stopped mid-flight. atexit handlers still run.
@@ -62,6 +63,7 @@ struct fb_slot {
     uint8_t *px;
     size_t   cap;
     uint32_t bpp;
+    uint32_t width, height;
 };
 
 /* What the window takes from SDL, and gives back on every way out. */
@@ -78,6 +80,7 @@ static volatile int    s_wake_pending;
 static volatile int    s_in_present;         /* executor inside Present */
 static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
 static uint32_t          s_fb_aa_sy = 1;      /* flip writer only */
+static XboxFramebufferReadback2x s_readback_2x;
 
 /* PVIDEO does not submit framebuffer flips. Poll its two overlay banks from
  * the SDL main thread, copy a complete YUY2 frame, and clear the consumed bit
@@ -171,11 +174,18 @@ void xbox_FramebufferWindowSetAA(uint32_t sy)
 /* The window is opened by xbox_HostWindowMain, on the main thread. */
 void xbox_FramebufferWindowStart(void) {}
 
+void xbox_FramebufferWindowSetReadback2x(XboxFramebufferReadback2x readback)
+{
+    __atomic_store_n(&s_readback_2x, readback, __ATOMIC_RELEASE);
+}
+
 /* The back slot is filled: make it the ready one. An unshown ready frame is
  * overwritten (dropped), never waited for. */
-static void publish(uint32_t bpp)
+static void publish(uint32_t bpp, uint32_t width, uint32_t height)
 {
     s_slot[s_back].bpp = bpp;          /* only this thread touches s_back */
+    s_slot[s_back].width = width;
+    s_slot[s_back].height = height;
     pthread_mutex_lock(&s_lock);
     {
         int t = s_ready;
@@ -197,24 +207,33 @@ static void publish(uint32_t bpp)
     }
 }
 
+static int reserve_slot(struct fb_slot *s, size_t need)
+{
+    if (s->cap < need) {
+        uint8_t *n = (uint8_t *)realloc(s->px, need);
+        if (!n)
+            return 0;
+        s->px = n;
+        s->cap = need;
+    }
+    return 1;
+}
+
 static void present_copy(uint32_t fb_va, uint32_t pitch)
 {
     struct fb_slot *s = &s_slot[s_back];
     const uint8_t *src;
     uint32_t source_bpp = pitch / FB_W, y;
     uint32_t bpp = source_bpp == 8 ? 4 : source_bpp;
-    size_t need;
+    XboxFramebufferReadback2x readback = __atomic_load_n(&s_readback_2x, __ATOMIC_ACQUIRE);
 
-    if (bpp != 2 && bpp != 4)
+    if (readback && reserve_slot(s, (size_t)(2 * FB_W) * (2 * FB_H) * 4) &&
+        readback(fb_va, pitch, 2 * FB_W, 2 * FB_H, (uint32_t *)s->px)) {
+        publish(4, 2 * FB_W, 2 * FB_H);
         return;
-    need = (size_t)FB_W * FB_H * bpp;
-    if (s->cap < need) {
-        uint8_t *n = (uint8_t *)realloc(s->px, need);
-        if (!n)
-            return;
-        s->px = n;
-        s->cap = need;
     }
+    if ((bpp != 2 && bpp != 4) || !reserve_slot(s, (size_t)FB_W * FB_H * bpp))
+        return;
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
     for (y = 0; y < FB_H; y++) {
         uint8_t *dst = s->px + (size_t)y * FB_W * bpp;
@@ -228,7 +247,7 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
             memcpy(dst, src + (size_t)y * pitch, (size_t)FB_W * bpp);
         }
     }
-    publish(bpp);
+    publish(bpp, FB_W, FB_H);
 }
 
 /* Called by the pushbuffer executor when the title flips. */
@@ -354,7 +373,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Window *win;
     SDL_Renderer *ren;
     SDL_Texture *tex = NULL;
-    uint32_t tex_bpp = 0;
+    uint32_t tex_bpp = 0, tex_width = 0, tex_height = 0;
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
@@ -436,7 +455,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         SDL_Event ev;
         uint64_t seq, now;
         const uint8_t *px = NULL;
-        uint32_t bpp = 0, pitch = 0;
+        uint32_t bpp = 0, pitch = 0, width = FB_W, height = FB_H;
 
         /* Poll at display rate even after framebuffer flips: PVIDEO overlay
          * frames do not generate those events and their producer waits for
@@ -477,7 +496,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             shown_seq = seq;
             px = s_slot[s_front].px;
             bpp = s_slot[s_front].bpp;
-            pitch = FB_W * bpp;
+            width = s_slot[s_front].width;
+            height = s_slot[s_front].height;
+            pitch = width * bpp;
         } else if (!shown_seq && s_fb_va && s_fb_pitch) {
             /* No flip yet: the display surface, as the GDI window reads it. */
             bpp = s_fb_pitch / FB_W;
@@ -488,6 +509,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         if (has_overlay) {
             px = (const uint8_t *)s_pvideo_rgb;
             bpp = 4;
+            width = FB_W;
+            height = FB_H;
             pitch = FB_W * 4;
         } else if (had_overlay && !px && tex) {
             SDL_DestroyTexture(tex);
@@ -495,14 +518,16 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             dirty = 1;
         }
         if (px) {
-            if (!tex || bpp != tex_bpp) {
+            if (!tex || bpp != tex_bpp || width != tex_width || height != tex_height) {
                 if (tex)
                     SDL_DestroyTexture(tex);
                 tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
                                                       : SDL_PIXELFORMAT_RGB565,
                                         SDL_TEXTUREACCESS_STREAMING,
-                                        (int)FB_W, (int)FB_H);
+                                         (int)width, (int)height);
                 tex_bpp = bpp;
+                tex_width = width;
+                tex_height = height;
             }
             if (tex)
                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
