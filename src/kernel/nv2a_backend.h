@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 #include "nv2a_combiner.h"
+#include "nv2a_vsh_interp.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -121,6 +122,23 @@ void nv2a_backend_register(const Nv2aBackend *backend);
  * call replaces both registrations. */
 void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
                                              void (*present_sync)(void));
+
+/* Optional pre-transform path, registered after the backend and cleared when
+ * it is replaced. Return the number of triangles submitted, or zero to use
+ * the normal CPU transform and draw callback. Everything is borrowed for
+ * the call. fetch packs the selected attributes in increasing slot order. */
+typedef struct {
+    Nv2aVshProgram program;
+    const uint32_t *indices;
+    uint32_t count, primitive;    /* NV097 BEGIN_END (5..10 are triangles) */
+    uint32_t alternate_strip_winding, clip_near_z;
+    uint32_t fog_enable, fog_mode;
+    float fog_param[2];
+    void (*fetch)(uint32_t index, uint32_t mask, float (*values)[4]);
+} Nv2aProgramBatch;
+
+void nv2a_backend_set_program_draw(uint32_t (*draw_program)(const Nv2aSurface *,
+                                   const Nv2aBatch *, const Nv2aProgramBatch *));
 
 /* Decode a whole texture to 0xAARRGGBB, row-major, width*height entries.
  * Handles every format the executor can sample (swizzled, linear, DXT).

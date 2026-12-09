@@ -37,6 +37,29 @@ typedef struct {
     float tex[4][4];
 } Nv2aVshOutput;
 
+/* Decoded, read-only program for a hardware backend. Source mux 1/2/3 is
+ * temporary/input/constant; temp 12 aliases oPos. A destination of 255
+ * discards the write. Pointers remain valid until the executor advances. */
+enum { NV2A_VSH_TEMP = 1, NV2A_VSH_INPUT = 2, NV2A_VSH_CONST = 3 };
+typedef struct {
+    const float *cptr;          /* CPU interpreter fast path */
+    uint8_t mux, idx, neg, rel, ident, sw[4], c;
+} Nv2aVshSource;
+typedef struct {
+    uint8_t mac, ilu, mac_mask, ilu_mask, mac_dst, ilu_dst, omask, oaddr;
+    uint8_t to_o, from_ilu, final, reads;
+    Nv2aVshSource src[3];
+} Nv2aVshInstruction;
+typedef struct {
+    const Nv2aVshInstruction *instructions;
+    const uint32_t (*words)[4];
+    const float (*constants)[4];
+    uint32_t count, revision;
+} Nv2aVshProgram;
+
+/* Rejects state-writing, incomplete and debug-interpreted programs. */
+int nv2a_vsh_backend_program(Nv2aVshProgram *out);
+
 void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
 void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
 void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */

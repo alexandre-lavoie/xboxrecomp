@@ -176,6 +176,23 @@ static void check_paletted_decode(void)
     CHECK(!nv2a_backend_decode_texture(&tex, decoded));
 }
 
+static unsigned s_program_calls, s_program_accept;
+
+static uint32_t observe_program(const Nv2aSurface *s, const Nv2aBatch *b,
+                                const Nv2aProgramBatch *p)
+{
+    float inputs[2][4];
+    ++s_program_calls;
+    CHECK(s->color_va == COLOR_AT && b->state != NULL);
+    CHECK(p->count == 3 && p->primitive == 5 && p->program.count == 1);
+    CHECK(p->indices[0] == 0 && p->indices[1] == 1 && p->indices[2] == 2);
+    CHECK(p->program.instructions[0].src[0].mux == NV2A_VSH_INPUT);
+    p->fetch(p->indices[1], 1 | (1 << 4), inputs);
+    CHECK(near(inputs[0][0], 1) && near(inputs[0][1], -1) && near(inputs[0][3], 1));
+    CHECK(near(inputs[1][0], 0) && near(inputs[1][3], 1));
+    return s_program_accept;
+}
+
 int main(void)
 {
     Nv2aBackendFixture first, replacement;
@@ -244,6 +261,27 @@ int main(void)
     CHECK(replacement.draws == 1 && replacement.event_count == 1);
     CHECK(replacement.events[0].type == NV2A_BACKEND_FIXTURE_DRAW);
     CHECK(replacement.thread_mismatches == 0);
+
+    {
+        /* mov oPos, v0; FINAL. A declined GPU draw must still use the
+         * CPU-transformed draw callback. A handled draw must not run it. */
+        const uint32_t mov[4] = { 0, (1u << 21) | 0x1b, 2u << 26, (15u << 12) | (1u << 11) | 1u };
+        nv2a_vsh_set_instruction(0, mov);
+        method(0x1E94, 2);
+        nv2a_backend_set_program_draw(observe_program);
+        draw_triangle();
+        CHECK(s_program_calls == 1 && replacement.draws == 2);
+        s_program_accept = 1;
+        draw_triangle();
+        CHECK(s_program_calls == 2 && replacement.draws == 2);
+        nv2a_vsh_set_cxt_write(1);
+        draw_triangle();
+        CHECK(s_program_calls == 2 && replacement.draws == 3);
+        nv2a_vsh_set_cxt_write(0);
+        nv2a_backend_register(nv2a_backend_fixture_bind(&replacement));
+        draw_triangle();
+        CHECK(s_program_calls == 2 && replacement.draws == 4);
+    }
 
     nv2a_backend_register(NULL);
     first_events = replacement.event_count;

@@ -780,12 +780,21 @@ static void surface_apply_clip(void)
 
 static const Nv2aBackend *s_backend;
 static void (*s_backend_present_sync)(void);
+static uint32_t (*s_backend_program_draw)(const Nv2aSurface *, const Nv2aBatch *,
+                                         const Nv2aProgramBatch *);
+
+void nv2a_backend_set_program_draw(uint32_t (*draw_program)(const Nv2aSurface *,
+                                   const Nv2aBatch *, const Nv2aProgramBatch *))
+{
+    s_backend_program_draw = s_backend ? draw_program : NULL;
+}
 
 void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
                                              void (*present_sync)(void))
 {
     s_backend = backend;
     s_backend_present_sync = backend ? present_sync : NULL;
+    s_backend_program_draw = NULL;
 }
 
 void nv2a_backend_register(const Nv2aBackend *backend)
@@ -2325,6 +2334,27 @@ static Nv2aTexture backend_texture(const Texture *t)
 
 /* `textured`: the batch carried texture coordinates, so the bound texture is
  * part of it. */
+static void backend_batch_state(Nv2aBatch *batch, Nv2aTexture tex[4], int textured, int transformed)
+{
+    if (transformed && use_combiners()) {
+        unsigned st;
+        uint32_t fog = s_gpu.fog_color;
+        batch->combiner = &s_gpu.rc;
+        batch->fog_color = (fog & 0xff00ff00u) | ((fog & 255) << 16) | ((fog >> 16) & 255);
+        batch->clip_plane_mode = s_gpu.clip_plane_mode;
+        for (st = 0; st < 4; ++st) {
+            if (s_gpu.texs[st].valid && ((s_gpu.rc.stage_program >> (st * 5)) & 31)) {
+                tex[st] = backend_texture(&s_gpu.texs[st]);
+                batch->stages[st] = &tex[st];
+            }
+        }
+    }
+    if (textured && s_gpu.texs[0].valid) {
+        tex[0] = backend_texture(&s_gpu.texs[0]);
+        batch->texture = &tex[0];
+    }
+}
+
 static void backend_flush(int textured, int transformed)
 {
     Nv2aSurface surf;
@@ -2338,25 +2368,8 @@ static void backend_flush(int textured, int transformed)
     current_render_state(&rs);
     batch.vertices = s_bverts;
     batch.count = s_bcount;
-    batch.texture = NULL;
     batch.state = &rs;
-    if (transformed && use_combiners()) {
-        unsigned st;
-        uint32_t fog = s_gpu.fog_color;
-        batch.combiner = &s_gpu.rc;
-        batch.fog_color = (fog & 0xff00ff00u) | ((fog & 255) << 16) | ((fog >> 16) & 255);
-        batch.clip_plane_mode = s_gpu.clip_plane_mode;
-        for (st = 0; st < 4; ++st) {
-            if (s_gpu.texs[st].valid && ((s_gpu.rc.stage_program >> (st * 5)) & 31)) {
-                tex[st] = backend_texture(&s_gpu.texs[st]);
-                batch.stages[st] = &tex[st];
-            }
-        }
-    }
-    if (textured && s_gpu.texs[0].valid) {
-        tex[0] = backend_texture(&s_gpu.texs[0]);
-        batch.texture = &tex[0];
-    }
+    backend_batch_state(&batch, tex, textured, transformed);
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
@@ -3483,6 +3496,16 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
  * plane, see above), scaled like the vertices. Set by xf_set_viewport(). */
 static float s_xf_o[3];
 
+static int clip_near_z_enabled(void)
+{
+    static int near_z = -1;
+    if (near_z < 0) {
+        const char *e = getenv("RECOMP_CLIP_NEAR_Z");
+        near_z = !(e && e[0] == '0');
+    }
+    return near_z;
+}
+
 /* a * s + b * t, each weight computed on its own: with a vertex at 1e26 and
  * t a hair under 1, a + (b - a) * t rounds t to 1 and cancels to 0, which put
  * a clipped corner at the screen's origin. */
@@ -3530,16 +3553,11 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
 static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
                               const Nv2aVshOutput *c)
 {
-    static int near_z = -1;
     const Nv2aVshOutput *in[3];
     Nv2aVshOutput p0[8], p1[8];
     int n = 3, i, j, pl, planes, inside = 1;
 
-    if (near_z < 0) {
-        const char *e = getenv("RECOMP_CLIP_NEAR_Z");
-        near_z = !(e && e[0] == '0');
-    }
-    planes = near_z ? 2 : 1;
+    planes = clip_near_z_enabled() ? 2 : 1;
     in[0] = a; in[1] = b; in[2] = c;
     for (i = 0; i < 3; i++) {
         p0[i] = *in[i];
@@ -3587,6 +3605,59 @@ static int batch_uses_program(void)
     if (no_vsh < 0)
         no_vsh = getenv("RECOMP_NO_VSH") != NULL;
     return (s_gpu.xf_mode & 3) == 2 && !no_vsh;
+}
+
+static void fetch_program_inputs(uint32_t index, uint32_t mask, float (*values)[4])
+{
+    uint32_t a;
+    for (a = 0; mask; a++, mask >>= 1) {
+        if (!(mask & 1))
+            continue;
+        if (!s_gpu.attr[a].size)
+            memcpy(*values, s_gpu.imm_attr[a], sizeof *values);
+        else
+            fetch_attr(&s_gpu.attr[a], index, *values);
+        values++;
+    }
+}
+
+static int backend_try_program(uint32_t count)
+{
+    Nv2aProgramBatch raw = {0};
+    Nv2aSurface surf;
+    Nv2aRenderState state;
+    Nv2aBatch batch = {0};
+    Nv2aTexture tex[4];
+    uint32_t drawn;
+
+    if (!s_backend_program_draw || !batch_uses_program() ||
+        s_gpu.prim < NV_PRIM_TRIANGLES || s_gpu.prim > NV_PRIM_POLYGON ||
+        !nv2a_vsh_backend_program(&raw.program))
+        return 0;
+    raw.indices = s_gpu.idx;
+    raw.count = count;
+    raw.primitive = s_gpu.prim;
+    raw.alternate_strip_winding = strip_alt_winding();
+    raw.clip_near_z = clip_near_z_enabled();
+    raw.fog_enable = s_gpu.fog_enable;
+    raw.fog_mode = s_gpu.fog_mode;
+    raw.fog_param[0] = s_gpu.fog_param[0];
+    raw.fog_param[1] = s_gpu.fog_param[1];
+    raw.fetch = fetch_program_inputs;
+    current_surface(&surf);
+    current_render_state(&state);
+    batch.state = &state;
+    backend_batch_state(&batch, tex, 1, 1);
+    drawn = s_backend_program_draw(&surf, &batch, &raw);
+    if (!drawn)
+        return 0;
+    s_gpu.batches_program++;
+    s_gpu.verts_program += count;
+    s_gpu.tris_drawn += drawn;
+    if (s_gpu.texs[0].valid)
+        note_texture_use();
+    note_drawn();
+    return 1;
 }
 
 static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
@@ -3641,6 +3712,8 @@ static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
 
+    if (backend_try_program(n))
+        return;
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
     for (i = 0; i < n; i++)

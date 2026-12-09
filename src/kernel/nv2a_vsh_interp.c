@@ -401,29 +401,14 @@ static void vsh_init_regs(vec4 temp[12], vec4 *opos, float outregs[13][4])
  * Temps and oPos share one array here, oPos at index 12, so a temp source or
  * destination is one index (the field() loop maps 13..15 to R0 on reads and
  * drops them on writes; so does this). */
-enum { DEC_TEMP = 1, DEC_INPUT = 2, DEC_CONST = 3 };
-
-typedef struct {
-    const float *cptr;        /* DEC_CONST without a0: the row */
-    uint8_t mux, idx, neg, rel, ident;
-    uint8_t sw[4];
-    uint8_t c;
-} DecSrc;
-
-typedef struct {
-    uint8_t mac, ilu, mac_mask, ilu_mask, mac_dst, ilu_dst, omask, oaddr;
-    uint8_t to_o, from_ilu, final, reads;     /* reads: bit k = source k */
-    DecSrc  src[3];
-} DecIns;
-
 #define DEC_NO_DST 0xFF
 
-static DecIns   s_dec[NV2A_VSH_SLOTS];
+static Nv2aVshInstruction s_dec[NV2A_VSH_SLOTS];
 static uint32_t s_dec_count;                /* decoded instructions */
 static uint32_t s_dec_rev;
 static int      s_dec_valid;
 
-static void dec_src(const uint32_t *ins, int which, DecSrc *d)
+static void dec_src(const uint32_t *ins, int which, Nv2aVshSource *d)
 {
     uint32_t swz, reg;
 
@@ -446,12 +431,12 @@ static void dec_src(const uint32_t *ins, int which, DecSrc *d)
     d->c = (uint8_t)field(ins, 1, 13, 8);
     d->rel = (uint8_t)field(ins, 3, 1, 1);
     d->cptr = NULL;
-    if (d->mux == DEC_TEMP) {
+    if (d->mux == NV2A_VSH_TEMP) {
         d->idx = (uint8_t)(reg <= 12 ? reg : 0);  /* 12 is oPos; 13..15 read R0 */
-    } else if (d->mux == DEC_INPUT) {
+    } else if (d->mux == NV2A_VSH_INPUT) {
         d->idx = (uint8_t)field(ins, 1, 9, 4);
     } else {
-        d->mux = DEC_CONST;                       /* mux 0 reads c[] too */
+        d->mux = NV2A_VSH_CONST;                  /* mux 0 reads c[] too */
         d->idx = 0;
         if (!d->rel)
             d->cptr = s_const[d->c < NV2A_VSH_CONSTANTS ? d->c : 0];
@@ -478,7 +463,7 @@ static void dec_program(void)
 
     for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
         const uint32_t *ins = s_program[s];
-        DecIns *d = &s_dec[n++];
+        Nv2aVshInstruction *d = &s_dec[n++];
         uint32_t tdst = field(ins, 3, 20, 4), it;
         int k;
 
@@ -510,15 +495,37 @@ static void dec_program(void)
     s_dec_valid = 1;
 }
 
-static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
+int nv2a_vsh_backend_program(Nv2aVshProgram *out)
+{
+    static int debug = -1;
+    if (debug < 0) {
+        const char *decoded = getenv("RECOMP_VSH_DECODED");
+        debug = getenv("RECOMP_VSH_DUMP") || getenv("RECOMP_VSH_CHECK") ||
+                getenv("RECOMP_VSH_TRACE") || (decoded && decoded[0] == '0');
+    }
+    if (debug || s_cxt_write)
+        return 0;
+    if (!s_dec_valid || s_dec_rev != s_program_revision)
+        dec_program();
+    if (!s_dec_count || !s_dec[s_dec_count - 1].final)
+        return 0;
+    out->instructions = s_dec;
+    out->words = (const uint32_t (*)[4])(s_program + s_start_slot);
+    out->constants = (const float (*)[4])s_const;
+    out->count = s_dec_count;
+    out->revision = s_program_revision;
+    return 1;
+}
+
+static vec4 dec_read(const Nv2aVshSource *d, const float in[NV2A_VSH_INPUTS][4],
                      const vec4 *regs, int a0)
 {
     const float *s;
     vec4 r;
 
-    if (d->mux == DEC_TEMP)
+    if (d->mux == NV2A_VSH_TEMP)
         s = regs[d->idx].v;
-    else if (d->mux == DEC_INPUT)
+    else if (d->mux == NV2A_VSH_INPUT)
         s = in[d->idx];
     else if (d->cptr)
         s = d->cptr;
@@ -555,7 +562,7 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
     vsh_init_regs(regs, &regs[12], outregs);
 
     for (i = 0; i < s_dec_count; i++) {
-        const DecIns *d = &s_dec[i];
+        const Nv2aVshInstruction *d = &s_dec[i];
         vec4 a = {{0, 0, 0, 0}}, b = a, c = a;
         vec4 mres = {{0, 0, 0, 0}}, ires = {{0, 0, 0, 0}};
 
