@@ -82,6 +82,14 @@ static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
 static uint32_t          s_fb_aa_sy = 1;      /* flip writer only */
 static const XboxFramebufferReadback *s_readback;
 static int s_scaled_texture_failed;
+static unsigned s_desktop_w, s_desktop_h;
+
+int xbox_FramebufferWindowGetDesktopSize(unsigned *width, unsigned *height)
+{
+    *width = s_desktop_w;
+    *height = s_desktop_h;
+    return *width && *height;
+}
 
 /* PVIDEO does not submit framebuffer flips. Poll its two overlay banks from
  * the SDL main thread, copy a complete YUY2 frame, and clear the consumed bit
@@ -384,7 +392,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
-    int display_h;
+    int display_h, window_w, window_h;
 
     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
      * into an SDL_QUIT that a headless run never reads. Set before the
@@ -399,25 +407,48 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     scale = e ? atoi(e) : 2;
     if (scale < 1 || scale > 8)
         scale = 2;
-    /* Xbox widescreen is anamorphic: RAM and movie scanout are still 640x480. */
-    e = getenv("RECOMP_VIDEO_WIDESCREEN");
-    display_h = e && !strcmp(e, "1") ? FB_W * 9 / 16 : FB_H;
-    const SDL_Rect movie_rect = { ((int)FB_W - display_h * 4 / 3) / 2, 0,
-                                 display_h * 4 / 3, display_h };
-
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+    s_desktop_w = s_desktop_h = 0;
     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
         fprintf(stderr, "  [FBWIN] SDL video unavailable (%s); running headless\n",
                 SDL_GetError());
         return guest_main();
+    }
+    SDL_DisplayMode desktop;
+    int autofit = env_on("RECOMP_VIDEO_AUTOFIT") &&
+                  SDL_GetDesktopDisplayMode(0, &desktop) == 0 && desktop.w > 0 && desktop.h > 0;
+    /* Set the Xbox video option before the guest starts. Keep its 4:3 or
+     * anamorphic 16:9 layout; don't invent an aspect ratio for the title. */
+    if (autofit && !getenv("RECOMP_VIDEO_WIDESCREEN"))
+        setenv("RECOMP_VIDEO_WIDESCREEN", (int64_t)desktop.w * 2 >= (int64_t)desktop.h * 3 ? "1" : "0", 0);
+    e = getenv("RECOMP_VIDEO_WIDESCREEN");
+    display_h = e && !strcmp(e, "1") ? FB_W * 9 / 16 : FB_H;
+    const SDL_Rect movie_rect = { ((int)FB_W - display_h * 4 / 3) / 2, 0,
+                                 display_h * 4 / 3, display_h };
+    window_w = (int)FB_W * scale;
+    window_h = display_h * scale;
+    if (autofit && !getenv("RECOMP_WINDOW_SCALE")) {
+        SDL_Rect usable;
+        if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+            /* Leave room for the window frame and desktop panels. */
+            int w = (int)((int64_t)usable.w * 9 / 10), h = (int)((int64_t)usable.h * 9 / 10);
+            if ((int64_t)w * display_h > (int64_t)h * FB_W)
+                w = (int)((int64_t)h * FB_W / display_h);
+            else
+                h = (int)((int64_t)w * display_h / FB_W);
+            if (w > 0 && h > 0) {
+                window_w = w;
+                window_h = h;
+            }
+        }
     }
     /* Honor the same fullscreen environment setting as the Windows presenter. */
     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
     if (env_on("RECOMP_FULLSCREEN"))
         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
-    win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           (int)FB_W * scale, display_h * scale,
+    win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED_DISPLAY(0), SDL_WINDOWPOS_CENTERED_DISPLAY(0),
+                           window_w, window_h,
                            window_flags);
     ren = win ? SDL_CreateRenderer(win, -1,
                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
@@ -453,8 +484,13 @@ int xbox_HostWindowMain(int (*guest_main)(void))
      * game controllers; the input layer then only reads them. */
     xbox_InputSetMainPump(1);
     xbox_InputSdlInit();
+    if (autofit) {
+        s_desktop_w = desktop.w;
+        s_desktop_h = desktop.h;
+    }
     s_running = 1;
     if (!start_guest()) {
+        s_desktop_w = s_desktop_h = 0;
         fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
         s_running = 0;
         xbox_InputSetMainPump(0);
