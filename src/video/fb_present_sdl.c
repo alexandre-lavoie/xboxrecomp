@@ -25,7 +25,7 @@
  * format is the GDI window's: 640x480, bpp from pitch / 640, 2 = R5G6B5,
  * 4 = X8R8G8B8. Before the first flip the window reads the AvSetDisplayMode
  * surface directly, as the GDI window does, for a title that never flips.
- * An optional host renderer can supply a 2x frame instead of the RAM copy.
+ * An optional host renderer can supply a scaled frame instead of the RAM copy.
  *
  * Closing the window ends the process: the window owns the main thread, and
  * lifted code cannot be stopped mid-flight. atexit handlers still run.
@@ -80,7 +80,8 @@ static volatile int    s_wake_pending;
 static volatile int    s_in_present;         /* executor inside Present */
 static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
 static uint32_t          s_fb_aa_sy = 1;      /* flip writer only */
-static XboxFramebufferReadback2x s_readback_2x;
+static const XboxFramebufferReadback *s_readback;
+static int s_scaled_texture_failed;
 
 /* PVIDEO does not submit framebuffer flips. Poll its two overlay banks from
  * the SDL main thread, copy a complete YUY2 frame, and clear the consumed bit
@@ -174,9 +175,14 @@ void xbox_FramebufferWindowSetAA(uint32_t sy)
 /* The window is opened by xbox_HostWindowMain, on the main thread. */
 void xbox_FramebufferWindowStart(void) {}
 
-void xbox_FramebufferWindowSetReadback2x(XboxFramebufferReadback2x readback)
+void xbox_FramebufferWindowSetReadback(const XboxFramebufferReadback *readback)
 {
-    __atomic_store_n(&s_readback_2x, readback, __ATOMIC_RELEASE);
+    /* SDL takes int dimensions and pitch. Limit each of the three CPU slots
+     * to 64 MiB, including on 32-bit hosts. */
+    if (readback && (!readback->read || !readback->width || !readback->height ||
+        readback->width > (64u << 20) / 4 / readback->height))
+        readback = NULL;
+    __atomic_store_n(&s_readback, readback, __ATOMIC_RELEASE);
 }
 
 /* The back slot is filled: make it the ready one. An unshown ready frame is
@@ -225,11 +231,12 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
     const uint8_t *src;
     uint32_t source_bpp = pitch / FB_W, y;
     uint32_t bpp = source_bpp == 8 ? 4 : source_bpp;
-    XboxFramebufferReadback2x readback = __atomic_load_n(&s_readback_2x, __ATOMIC_ACQUIRE);
+    const XboxFramebufferReadback *readback = __atomic_load_n(&s_readback, __ATOMIC_ACQUIRE);
 
-    if (readback && reserve_slot(s, (size_t)(2 * FB_W) * (2 * FB_H) * 4) &&
-        readback(fb_va, pitch, 2 * FB_W, 2 * FB_H, (uint32_t *)s->px)) {
-        publish(4, 2 * FB_W, 2 * FB_H);
+    if (readback && !__atomic_load_n(&s_scaled_texture_failed, __ATOMIC_RELAXED) &&
+        reserve_slot(s, (size_t)readback->width * readback->height * 4) &&
+        readback->read(fb_va, pitch, readback->width, readback->height, (uint32_t *)s->px)) {
+        publish(4, readback->width, readback->height);
         return;
     }
     if ((bpp != 2 && bpp != 4) || !reserve_slot(s, (size_t)FB_W * FB_H * bpp))
@@ -519,17 +526,27 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         }
         if (px) {
             if (!tex || bpp != tex_bpp || width != tex_width || height != tex_height) {
-                if (tex)
-                    SDL_DestroyTexture(tex);
-                tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
+                SDL_Texture *next = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
                                                       : SDL_PIXELFORMAT_RGB565,
                                         SDL_TEXTUREACCESS_STREAMING,
-                                         (int)width, (int)height);
-                tex_bpp = bpp;
-                tex_width = width;
-                tex_height = height;
+                                        (int)width, (int)height);
+                if (next) {
+                    if (tex)
+                        SDL_DestroyTexture(tex);
+                    tex = next;
+                    tex_bpp = bpp;
+                    tex_width = width;
+                    tex_height = height;
+                } else {
+                    if (width != FB_W || height != FB_H) {
+                        if (!__atomic_exchange_n(&s_scaled_texture_failed, 1, __ATOMIC_RELAXED))
+                            fprintf(stderr, "  [FBWIN] %ux%u texture failed (%s); presenting guest framebuffer\n",
+                                    width, height, SDL_GetError());
+                    }
+                    px = NULL;
+                }
             }
-            if (tex)
+            if (px && tex)
                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
             dirty = 1;
         }

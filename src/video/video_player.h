@@ -77,13 +77,15 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws);
  * just calls guest_main. */
 int  xbox_HostWindowMain(int (*guest_main)(void));
 
-/* Optional host scanout readback on the flip thread. Write a tightly packed
- * XRGB8888 frame at twice the native width and height and return nonzero,
- * or return zero to present guest RAM as usual. Pass NULL to unregister. */
-typedef int (*XboxFramebufferReadback2x)(uint32_t va, uint32_t pitch,
-                                        unsigned width, unsigned height,
-                                        uint32_t *pixels);
-void xbox_FramebufferWindowSetReadback2x(XboxFramebufferReadback2x readback);
+/* Optional host scanout on the flip thread. Return nonzero after writing a
+ * tightly packed XRGB8888 frame, or zero to present guest RAM as usual.
+ * Register an immutable descriptor kept alive until the flip thread stops. */
+typedef struct {
+    unsigned width, height;
+    int (*read)(uint32_t va, uint32_t pitch, unsigned width, unsigned height,
+                uint32_t *pixels);
+} XboxFramebufferReadback;
+void xbox_FramebufferWindowSetReadback(const XboxFramebufferReadback *readback);
 #endif
 
 #endif /* BURNOUT3_VIDEO_PLAYER_H */
