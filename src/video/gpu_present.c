@@ -92,10 +92,32 @@ static ID3DBlob *compile(const char *entry, const char *target)
     return code;
 }
 
+static int make_frame_texture(uint32_t width, uint32_t height)
+{
+    ID3D11Texture2D *frame = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    ZeroMemory(&td, sizeof td);
+    td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &frame)))
+        return 0;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)frame, NULL, &srv))) {
+        ID3D11Texture2D_Release(frame);
+        return 0;
+    }
+    if (s_srv) ID3D11ShaderResourceView_Release(s_srv);
+    if (s_frame) ID3D11Texture2D_Release(s_frame);
+    s_srv = srv;
+    s_frame = frame;
+    s_w = width; s_h = height;
+    return 1;
+}
+
 int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
 {
     DXGI_SWAP_CHAIN_DESC sd;
-    D3D11_TEXTURE2D_DESC td;
     D3D11_SAMPLER_DESC smp;
     ID3DBlob *vsb, *psb;
     HRESULT hr;
@@ -104,7 +126,6 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     if (v && v[0] == '0')
         s_vsync = 0;
     s_hwnd = hwnd;
-    s_w = width; s_h = height;
     client_size(&s_bw, &s_bh);
     ZeroMemory(&sd, sizeof sd);
     sd.BufferDesc.Width  = s_bw;
@@ -134,10 +155,6 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
             IDXGIFactory_Release(fac);
         }
     }
-    ZeroMemory(&td, sizeof td);
-    td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ZeroMemory(&smp, sizeof smp);
     smp.Filter = (f && (f[0] == 'p' || f[0] == 'P')) ? D3D11_FILTER_MIN_MAG_MIP_POINT
                                                      : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -146,8 +163,7 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     vsb = compile("vs", "vs_4_0");
     psb = compile("ps", "ps_4_0");
     if (!vsb || !psb || !make_rtv()
-        || FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_frame))
-        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_frame, NULL, &s_srv))
+        || !make_frame_texture(width, height)
         || FAILED(ID3D11Device_CreateSamplerState(s_dev, &smp, &s_samp))
         || FAILED(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
                                                   ID3D10Blob_GetBufferSize(vsb), NULL, &s_vs))
@@ -170,7 +186,7 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
 /* Returns 0 when nothing was shown: the window is occluded or the display
  * is off, and Present does not wait for vsync then -- the caller must pace
  * itself instead of spinning. The pixels are read before this returns. */
-int gpu_present_frame(const uint32_t *pixels)
+int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height)
 {
     static const float black[4] = {0, 0, 0, 1};
     D3D11_VIEWPORT vp;
@@ -179,6 +195,11 @@ int gpu_present_frame(const uint32_t *pixels)
 
     if (!s_rtv || !pixels)
         return 0;
+    if ((width != s_w || height != s_h) && !make_frame_texture(width, height)) {
+        fprintf(stderr, "  [D3D] cannot upload %ux%u frame; switching to GDI\n", width, height);
+        gpu_present_shutdown();
+        return 0;
+    }
     client_size(&cw, &ch);
     if (cw != s_bw || ch != s_bh) {
         /* The window was resized (or went fullscreen): a back buffer its size. */
@@ -186,8 +207,10 @@ int gpu_present_frame(const uint32_t *pixels)
         ID3D11RenderTargetView_Release(s_rtv);
         s_rtv = NULL;
         if (FAILED(IDXGISwapChain_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN, 0))
-            || !make_rtv())
+            || !make_rtv()) {
+            gpu_present_shutdown();
             return 0;
+        }
         s_bw = cw; s_bh = ch;
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_frame, 0, NULL,

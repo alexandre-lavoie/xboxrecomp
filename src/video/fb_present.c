@@ -26,6 +26,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@
  * them. */
 #include "keyboard.h"   /* src/input */
 #include "gpu_present.h"
+#include "video_player.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include <stdbool.h>
 #include "pvideo_scanout.h"
@@ -64,6 +66,48 @@ static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
 static uint32_t     *s_present[2];
 static LONG          s_present_idx = -1;   /* -1 until the first flip */
 static SRWLOCK       s_present_lock = SRWLOCK_INIT;
+/* Keep the native copy for screenshots and PVIDEO composition. The host
+ * image is optional and is published under the same lock as the native one. */
+static const XboxFramebufferReadback *s_readback;
+static uint32_t *s_scaled;
+static size_t s_scaled_cap;
+static unsigned s_scaled_w, s_scaled_h;
+
+void xbox_FramebufferWindowSetReadback(const XboxFramebufferReadback *readback)
+{
+    AcquireSRWLockExclusive(&s_present_lock);
+    s_readback = readback;
+    s_scaled_w = s_scaled_h = 0;
+    free(s_scaled);
+    s_scaled = NULL;
+    s_scaled_cap = 0;
+    ReleaseSRWLockExclusive(&s_present_lock);
+}
+
+int xbox_FramebufferWindowGetDesktopSize(unsigned *width, unsigned *height)
+{
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0 || h <= 0)
+        return 0;
+    *width = (unsigned)w;
+    *height = (unsigned)h;
+    return 1;
+}
+
+static int reserve_pixels(uint32_t **pixels, size_t *capacity, unsigned w, unsigned h)
+{
+    if (!w || !h || w > INT_MAX || h > INT_MAX || SIZE_MAX / sizeof **pixels / w < h)
+        return 0;
+    size_t count = (size_t)w * h;
+    if (count > *capacity) {
+        uint32_t *next = realloc(*pixels, count * sizeof **pixels);
+        if (!next)
+            return 0;
+        *pixels = next;
+        *capacity = count;
+    }
+    return 1;
+}
 
 /* The last PVIDEO frame shown. A frame stays on screen until the next one or
  * STOP, but once its bank is consumed the title may reuse the memory, so the
@@ -75,19 +119,19 @@ static uint32_t      s_pvideo_regs[0x1000 / 4];
 
 /* Draw the video overlay over s_rgb: a newly submitted bank if there is one
  * (copied, drawn, then handed back to the title), else the last frame. */
-static void fb_overlay(void)
+static bool fb_overlay(void)
 {
     uint32_t regs[0x1000 / 4];
     unsigned bank;
     bool presented = false;
 
-    if (!s_rgb || !nv2a_hook_pvideo_snapshot(regs)) return;
+    if (!s_rgb || !nv2a_hook_pvideo_snapshot(regs)) return false;
     if ((regs[NV_PVIDEO_STOP / 4] & 1u) ||
         (s_pvideo_source &&
          regs[(NV_PVIDEO_SIZE_IN + s_pvideo_bank * 4) / 4] == UINT32_MAX)) {
         free(s_pvideo_source);
         s_pvideo_source = NULL;
-        if (regs[NV_PVIDEO_STOP / 4] & 1u) return;
+        if (regs[NV_PVIDEO_STOP / 4] & 1u) return false;
     }
     for (bank = 0; bank < 2; ++bank) {
         uint64_t physical = (uint64_t)regs[(NV_PVIDEO_BASE + bank * 4) / 4] +
@@ -125,8 +169,9 @@ static void fb_overlay(void)
         nv2a_hook_pvideo_consume(bank);
     }
     if (!presented && s_pvideo_source)
-        pvideo_scanout(s_pvideo_regs, s_pvideo_source, s_pvideo_bytes, s_rgb,
-                       s_fb_width, s_fb_height, s_pvideo_bank);
+        presented = pvideo_scanout(s_pvideo_regs, s_pvideo_source, s_pvideo_bytes, s_rgb,
+                                   s_fb_width, s_fb_height, s_pvideo_bank);
+    return presented;
 }
 
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
@@ -201,18 +246,29 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
             memset(dst, 0, (size_t)s_fb_width * 4);
         }
     }
+    s_scaled_w = s_scaled_h = 0;
+    if (s_readback && reserve_pixels(&s_scaled, &s_scaled_cap, s_readback->width, s_readback->height) &&
+        s_readback->read(fb_va, pitch, s_readback->width, s_readback->height, s_scaled)) {
+        s_scaled_w = s_readback->width;
+        s_scaled_h = s_readback->height;
+    }
     s_present_idx = next;
     ReleaseSRWLockExclusive(&s_present_lock);
 }
 
-static int fb_copy_presented_frame(uint32_t *dst)
+static int fb_copy_presented_frame(uint32_t **scaled, size_t *capacity, unsigned *w, unsigned *h)
 {
     int copied = 0;
 
     AcquireSRWLockShared(&s_present_lock);
     if (s_present_idx >= 0) {
-        memcpy(dst, s_present[s_present_idx],
+        memcpy(s_rgb, s_present[s_present_idx],
                (size_t)s_fb_width * s_fb_height * 4);
+        if (s_scaled_w && reserve_pixels(scaled, capacity, s_scaled_w, s_scaled_h)) {
+            memcpy(*scaled, s_scaled, (size_t)s_scaled_w * s_scaled_h * sizeof **scaled);
+            *w = s_scaled_w;
+            *h = s_scaled_h;
+        }
         copied = 1;
     }
     ReleaseSRWLockShared(&s_present_lock);
@@ -456,38 +512,47 @@ int xbox_FramebufferDumpBmp(const char *path)
 
 /* GDI: the frame letterboxed into the client area, like the D3D11
  * presenter; the borders are cleared when the size changes. */
-static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi, const uint32_t *pixels,
+                     unsigned width, unsigned height)
 {
     static LONG lw, lh;
+    static unsigned last_width, last_height;
     RECT c;
     LONG cw, ch, w, h;
     GetClientRect(hwnd, &c);
     cw = c.right - c.left; ch = c.bottom - c.top;
     if (cw <= 0 || ch <= 0)
         return;
-    if (cw != lw || ch != lh) {
+    if (cw != lw || ch != lh || width != last_width || height != last_height) {
         FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
         lw = cw; lh = ch;
+        last_width = width; last_height = height;
     }
-    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
-        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
+    if ((long long)cw * height <= (long long)ch * width) {
+        w = cw; h = (LONG)((long long)cw * height / width);
     } else {
-        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
+        h = ch; w = (LONG)((long long)ch * width / height);
     }
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
     StretchDIBits(hdc, (cw - w) / 2, (ch - h) / 2, w, h,
-                  0, 0, (int)s_fb_width, (int)s_fb_height,
-                  s_rgb, bi, DIB_RGB_COLORS, SRCCOPY);
+                  0, 0, (int)width, (int)height,
+                  pixels, bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-/* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
+/* Put the chosen frame on screen: D3D11 when it is up (which waits
  * for vsync, so returns 1 when the loop is already paced), else GDI. */
-static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+static int fb_show(HWND hwnd, HDC hdc, BITMAPINFO *bi, const uint32_t *pixels,
+                   unsigned width, unsigned height)
 {
-    if (gpu_present_active())
-        return gpu_present_frame(s_rgb);
-    gdi_blit(hwnd, hdc, bi);
+    if (gpu_present_active()) {
+        int paced = gpu_present_frame(pixels, width, height);
+        if (gpu_present_active())
+            return paced;
+    }
+    bi->bmiHeader.biWidth = (LONG)width;
+    bi->bmiHeader.biHeight = -(LONG)height; /* top-down */
+    gdi_blit(hwnd, hdc, bi, pixels, width, height);
     return 0;
 }
 
@@ -498,6 +563,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     BITMAPINFO bi;
     RECT r;
     int fb_pinned;
+    uint32_t *scaled = NULL;
+    size_t scaled_cap = 0;
 
     (void)unused;
 
@@ -550,8 +617,6 @@ static DWORD WINAPI fb_thread(LPVOID unused)
 
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth       = (LONG)s_fb_width;
-    bi.bmiHeader.biHeight      = -(LONG)s_fb_height;   /* top-down */
     bi.bmiHeader.biPlanes      = 1;
     bi.bmiHeader.biBitCount    = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -568,17 +633,17 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
         int paced = 0;
+        unsigned w = 0, h = 0;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_rgb && fb_copy_presented_frame(s_rgb)) {
-            /* A finished frame, published by the flip. Copied into s_rgb so
-             * the dump path and GDI see one consistent image even if the
-             * next flip lands mid-blit. */
-            if (!fb_pinned)
-                fb_overlay();
-            paced = fb_show(hwnd, hdc, &bi);
+        if (s_rgb && !fb_pinned && fb_copy_presented_frame(&scaled, &scaled_cap, &w, &h)) {
+            /* Movies use guest-sized coordinates and a guest color key. */
+            if (fb_overlay() || !w)
+                paced = fb_show(hwnd, hdc, &bi, s_rgb, s_fb_width, s_fb_height);
+            else
+                paced = fb_show(hwnd, hdc, &bi, scaled, w, h);
         } else if (s_fb_va && s_fb_pitch && s_rgb) {
             /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
              * before, which is also what a title that never flips needs. */
@@ -587,7 +652,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             fb_convert(src, s_fb_pitch / s_fb_width);
             if (!fb_pinned)
                 fb_overlay();
-            paced = fb_show(hwnd, hdc, &bi);
+            paced = fb_show(hwnd, hdc, &bi, s_rgb, s_fb_width, s_fb_height);
         }
         {
             /* One dump a few seconds in, so the title has had time to render
@@ -635,6 +700,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
     free(s_rgb);
+    free(scaled);
     s_rgb = NULL;
     free(s_pvideo_source);
     s_pvideo_source = NULL;

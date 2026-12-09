@@ -76,9 +76,10 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws);
  * or the window is closed (the process exits). Otherwise, or headless, it
  * just calls guest_main. */
 int  xbox_HostWindowMain(int (*guest_main)(void));
+#endif
 
-/* Desktop mode detected by the SDL presenter at startup with
- * RECOMP_VIDEO_AUTOFIT=1. Returns zero when no display was detected. */
+/* Primary desktop dimensions. Returns zero if unavailable (SDL only detects
+ * the desktop at startup with RECOMP_VIDEO_AUTOFIT=1). */
 int xbox_FramebufferWindowGetDesktopSize(unsigned *width, unsigned *height);
 
 /* Optional host scanout on the flip thread. Return nonzero after writing a
@@ -90,6 +91,5 @@ typedef struct {
                 uint32_t *pixels);
 } XboxFramebufferReadback;
 void xbox_FramebufferWindowSetReadback(const XboxFramebufferReadback *readback);
-#endif
 
 #endif /* BURNOUT3_VIDEO_PLAYER_H */
