@@ -160,6 +160,22 @@ static int near(float a, float b)
     return fabsf(a - b) < 1e-3f;
 }
 
+static void check_paletted_decode(void)
+{
+    Nv2aTexture tex = { .offset = 0x4000, .width = 2, .height = 2, .color = 0x0b,
+                        .palette = 0x5000 };
+    const uint32_t colors[4] = { 0x10112233u, 0x80445566u, 0xff778899u, 0x00aabbccu };
+    uint32_t decoded[4];
+    memcpy(s_mem + tex.palette, colors, sizeof colors);
+    for (unsigned i = 0; i < 4; ++i)
+        s_mem[tex.offset + i] = 3 - i;
+    CHECK(nv2a_backend_decode_texture(&tex, decoded));
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(decoded[i] == colors[3 - i]);
+    tex.palette = 0;
+    CHECK(!nv2a_backend_decode_texture(&tex, decoded));
+}
+
 int main(void)
 {
     Nv2aBackendFixture first, replacement;
@@ -167,6 +183,7 @@ int main(void)
     size_t first_events;
 
     configure_executor();
+    check_paletted_decode();
     nv2a_backend_fixture_init(&first);
     nv2a_backend_fixture_set_observer(&first, observe_backend, NULL);
     nv2a_backend_register_with_present_sync(

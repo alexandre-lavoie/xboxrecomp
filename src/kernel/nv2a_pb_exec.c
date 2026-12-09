@@ -857,7 +857,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
     s_gpu.texs[0].color  = tex->color;
     s_gpu.texs[0].addr_u = 3;
     s_gpu.texs[0].addr_v = 3;
-    s_gpu.texs[0].palette = 0;          /* ponytail: no palettised formats */
+    s_gpu.texs[0].palette = tex->palette;
     s_gpu.texs[0].levels = 1;
     s_gpu.texs[0].filter = 0;
     s_gpu.texs[0].cube   = 0;
@@ -2261,6 +2261,16 @@ static void dump_surface_bmp(void);
  * the screen-space path does, whatever stale texture the stage still holds. */
 static int s_xf_no_tex;
 
+static float fog_factor(float d);
+
+static int use_combiners(void)
+{
+    static int disabled = -1;
+    if (disabled < 0)
+        disabled = getenv("RECOMP_NO_COMBINERS") != NULL;
+    return s_gpu.rc_seen && !disabled;
+}
+
 /* Triangles bound for a back end: collected for the whole batch, handed over
  * in one draw() call by backend_flush(). Whatever feeds them -- the program
  * and fixed-function paths here, or the screen-space path below -- the back
@@ -2295,16 +2305,32 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->diffuse = pack_color(v->d0);
     o->u = v->tex[0][0] * su;
     o->v = v->tex[0][1] * sv;
+    if (use_combiners()) {
+        memcpy(o->rc_diffuse, v->d0, sizeof o->rc_diffuse);
+        memcpy(o->specular, v->d1, sizeof o->specular);
+        memcpy(o->texcoord, v->tex, sizeof o->texcoord);
+        o->fog = fog_factor(v->fog[0]);
+    }
+}
+
+static Nv2aTexture backend_texture(const Texture *t)
+{
+    Nv2aTexture out = {
+        t->offset, t->width, t->height, t->pitch, t->color,
+        t->addr_u, t->addr_v, t->pitch ? 1 : t->levels, t->filter,
+        t->palette, t->border, t->border_color, tex_size_from_format(t->color), t->cube
+    };
+    return out;
 }
 
 /* `textured`: the batch carried texture coordinates, so the bound texture is
  * part of it. */
-static void backend_flush(int textured)
+static void backend_flush(int textured, int transformed)
 {
     Nv2aSurface surf;
     Nv2aRenderState rs;
-    Nv2aTexture tex;
-    Nv2aBatch batch;
+    Nv2aTexture tex[4];
+    Nv2aBatch batch = {0};
 
     if (!s_bcount)
         return;
@@ -2314,17 +2340,22 @@ static void backend_flush(int textured)
     batch.count = s_bcount;
     batch.texture = NULL;
     batch.state = &rs;
+    if (transformed && use_combiners()) {
+        unsigned st;
+        uint32_t fog = s_gpu.fog_color;
+        batch.combiner = &s_gpu.rc;
+        batch.fog_color = (fog & 0xff00ff00u) | ((fog & 255) << 16) | ((fog >> 16) & 255);
+        batch.clip_plane_mode = s_gpu.clip_plane_mode;
+        for (st = 0; st < 4; ++st) {
+            if (s_gpu.texs[st].valid && ((s_gpu.rc.stage_program >> (st * 5)) & 31)) {
+                tex[st] = backend_texture(&s_gpu.texs[st]);
+                batch.stages[st] = &tex[st];
+            }
+        }
+    }
     if (textured && s_gpu.texs[0].valid) {
-        tex.offset = s_gpu.texs[0].offset;
-        tex.width  = s_gpu.texs[0].width;
-        tex.height = s_gpu.texs[0].height;
-        tex.pitch  = s_gpu.texs[0].pitch;
-        tex.color  = s_gpu.texs[0].color;
-        tex.addr_u = s_gpu.texs[0].addr_u;
-        tex.addr_v = s_gpu.texs[0].addr_v;
-        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
-        tex.filter = s_gpu.texs[0].filter;
-        batch.texture = &tex;
+        tex[0] = backend_texture(&s_gpu.texs[0]);
+        batch.texture = &tex[0];
     }
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;
@@ -3311,15 +3342,11 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     const float *a, *b, *c;
     float area, su = 1.0f, sv = 1.0f;
     int k;
-    static int no_rc = -1;
-
-    if (no_rc < 0)
-        no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
     memset(&T, 0, sizeof T);
     T.mem = (uint8_t *)xbox_GetMemoryOffset();
     T.bpp = surface_bpp();
     T.textured = s_gpu.texs[0].valid && !s_xf_no_tex;
-    T.use_rc = s_gpu.rc_seen && !no_rc;
+    T.use_rc = use_combiners();
     T.zmax = ((s_gpu.format >> 4) & 0xF) == 1 ? 65535.0f : 16777215.0f;
     T.va = va; T.vb = vb; T.vc = vc;
 
@@ -3753,7 +3780,7 @@ static void raster_batch_program(void)
     /* The batch's triangles, all at once (see xf_queue_push). */
     xf_queue_flush();
     if (backend_draws())
-        backend_flush(!s_xf_no_tex);
+        backend_flush(!s_xf_no_tex, 1);
 }
 
 static void raster_batch(void)
@@ -3836,7 +3863,7 @@ static void raster_batch(void)
         break;                             /* points and lines: not yet */
     }
     if (backend_draws())
-        backend_flush(textured);
+        backend_flush(textured, 0);
 
     if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
         fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);

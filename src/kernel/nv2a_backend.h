@@ -20,14 +20,13 @@
  * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
  * stencil state arrive in Nv2aRenderState.
  *
- * ponytail: register-combiner state and texture stages 1-3 are not passed on:
- * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
- * matters rather than adding callbacks.
+ * Transformed batches also carry optional register-combiner inputs.
  */
 #ifndef NV2A_BACKEND_H
 #define NV2A_BACKEND_H
 
 #include <stdint.h>
+#include "nv2a_combiner.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -51,6 +50,9 @@ typedef struct {
      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
      * 16-23). A back end that ignores them samples level 0. */
     uint32_t levels, filter;
+    uint32_t palette;           /* guest address for P8, 0 if not bound */
+    uint32_t border, border_color;
+    uint32_t normalized, cube;
 } Nv2aTexture;
 
 typedef struct {
@@ -58,6 +60,8 @@ typedef struct {
     float    rhw;               /* 1/w, 1 for pre-transformed batches */
     uint32_t diffuse;           /* 0xAARRGGBB */
     float    u, v;              /* texels */
+    float    rc_diffuse[4], specular[4], fog;
+    float    texcoord[4][4];     /* raw, homogeneous stage coordinates */
 } Nv2aVertex;
 
 /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
@@ -87,6 +91,12 @@ typedef struct {
     uint32_t           count;
     const Nv2aTexture *texture;     /* NULL: untextured */
     const Nv2aRenderState *state;
+    /* If non-NULL, use these rather than the legacy diffuse/stage-0 path.
+     * Like vertices and state, pointers are valid only during draw(). */
+    const Nv2aCombiner *combiner;
+    const Nv2aTexture *stages[4];
+    uint32_t fog_color;         /* 0xAARRGGBB */
+    uint32_t clip_plane_mode;
 } Nv2aBatch;
 
 typedef struct {
