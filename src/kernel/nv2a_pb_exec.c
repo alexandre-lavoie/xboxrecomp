@@ -780,6 +780,12 @@ static void surface_apply_clip(void)
 
 static const Nv2aBackend *s_backend;
 static void (*s_backend_present_sync)(void);
+static void (*s_flip_pacer)(void);
+
+void nv2a_pb_set_flip_pacer(void (*pacer)(void))
+{
+    s_flip_pacer = pacer;
+}
 static uint32_t (*s_backend_program_draw)(const Nv2aSurface *, const Nv2aBatch *,
                                          const Nv2aProgramBatch *);
 
@@ -4946,6 +4952,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (s_ftrace == 2)
             fprintf(stderr, "[FTRACE] FLIP_STALL presenting %08X (color now %08X)%c",
                     s_gpu.drawn_offset, s_gpu.color_offset, 10);
+        if (s_flip_pacer)
+            s_flip_pacer();
         /* The stall ends when the buffer being read is the one just finished.
          * There is no scanout here to wait for, so that is now; when the
          * title may go on is the flip hold's (below). */

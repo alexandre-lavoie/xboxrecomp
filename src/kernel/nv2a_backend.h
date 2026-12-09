@@ -123,6 +123,11 @@ void nv2a_backend_register(const Nv2aBackend *backend);
 void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
                                              void (*present_sync)(void));
 
+/* Optional app-level pacing before each FLIP_STALL completes, on the
+ * executor thread. Independent of raster backend and host presentation.
+ * Register before the title submits work; NULL disables it. */
+void nv2a_pb_set_flip_pacer(void (*pacer)(void));
+
 /* Optional pre-transform path, registered after the backend and cleared when
  * it is replaced. Return the number of triangles submitted, or zero to use
  * the normal CPU transform and draw callback. Everything is borrowed for

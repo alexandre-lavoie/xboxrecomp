@@ -22,6 +22,7 @@ static size_t s_order_count;
 enum {
     ORDER_CLEAR = 1,
     ORDER_DRAW,
+    ORDER_PACE,
     ORDER_SYNC,
     ORDER_PRESENT,
     ORDER_FLIP,
@@ -60,6 +61,11 @@ static void append_order(unsigned value)
     CHECK(s_order_count < sizeof(s_order) / sizeof(s_order[0]));
     if (s_order_count < sizeof(s_order) / sizeof(s_order[0]))
         s_order[s_order_count++] = value;
+}
+
+static void pace_flip(void)
+{
+    append_order(ORDER_PACE);
 }
 
 void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch)
@@ -210,12 +216,14 @@ int main(void)
     method(0x1D90, 0xFF102030u);
     method(0x1D94, 0xF0);
     draw_triangle();
+    nv2a_pb_set_flip_pacer(pace_flip);
     method(0x0130, 0);
+    nv2a_pb_set_flip_pacer(NULL);
 
-    CHECK(s_order_count == 5);
+    CHECK(s_order_count == 6);
     CHECK(s_order[0] == ORDER_CLEAR && s_order[1] == ORDER_DRAW);
-    CHECK(s_order[2] == ORDER_SYNC && s_order[3] == ORDER_PRESENT);
-    CHECK(s_order[4] == ORDER_FLIP);
+    CHECK(s_order[2] == ORDER_PACE && s_order[3] == ORDER_SYNC);
+    CHECK(s_order[4] == ORDER_PRESENT && s_order[5] == ORDER_FLIP);
     CHECK(first.clears == 1 && first.draws == 1);
     CHECK(first.syncs == 1 && first.flips == 1);
     CHECK(first.event_count == 4 && first.dropped_events == 0);
