@@ -7724,18 +7724,46 @@ static void ke_shadow_remove(uint32_t guest_va)
  * Opt-in because it changes what every such wait does: a wait that failed at
  * once now blocks until the event is set, and on a title whose setter the
  * runtime does not model yet (a GPU interrupt, say) that turns a spin into a
- * hang. Turn it on for a title that waits on events it built itself. */
+ * hang. A hex start-end range limits it to the guest return addresses of
+ * the relevant kernel calls. Include both waits and signals: completion
+ * can signal the event before the waiting thread enters the kernel. */
+static uint32_t g_title_event_caller_lo = 1, g_title_event_caller_hi;
+
+static void ke_guest_event_configure(void)
+{
+    const char *e = getenv("RECOMP_TITLE_KEVENTS");
+    char *end;
+    unsigned long lo, hi;
+
+    g_title_event_caller_lo = 1;
+    g_title_event_caller_hi = 0;
+    if (!e || !*e || strcmp(e, "0") == 0)
+        return;
+    if (strcmp(e, "1") == 0) {
+        g_title_event_caller_lo = 0;
+        g_title_event_caller_hi = UINT32_MAX;
+        return;
+    }
+    lo = strtoul(e, &end, 16);
+    if (end != e && *end == '-') {
+        const char *start = end + 1;
+        hi = strtoul(start, &end, 16);
+        if (end != start && !*end && lo && lo <= hi && hi <= UINT32_MAX) {
+            g_title_event_caller_lo = (uint32_t)lo;
+            g_title_event_caller_hi = (uint32_t)hi;
+            return;
+        }
+    }
+    fprintf(stderr, "  [KERNEL] Invalid RECOMP_TITLE_KEVENTS=%s; expected 0, 1 or a hex start-end range\n", e);
+}
+
 static HANDLE ke_guest_event(uint32_t guest_va, int *type)
 {
-    static int enabled = -1;
     uint32_t hdr, i;
     HANDLE h = NULL;
 
-    if (enabled < 0) {
-        const char *e = getenv("RECOMP_TITLE_KEVENTS");
-        enabled = e && *e == '1';
-    }
-    if (!enabled)
+    if (g_xbox_kernel_caller < g_title_event_caller_lo ||
+        g_xbox_kernel_caller > g_title_event_caller_hi)
         return NULL;
     if (guest_va < 0x10000u || (guest_va & 3u))
         return NULL;
@@ -11190,6 +11218,8 @@ void xbox_kernel_bridge_init(void)
     int bridged = 0;
     int unbridged = 0;
     DWORD old_protect;
+
+    ke_guest_event_configure();
 
     /* The caller goes on to run the title's entry point: a guest thread
      * from here, so its raises drain queued DPCs before it creates any
