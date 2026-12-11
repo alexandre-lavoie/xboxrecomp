@@ -9,7 +9,7 @@
  * letterboxed to the frame's aspect ratio on black -- the window can be any
  * size (or borderless fullscreen) without stretching the picture.
  *
- * Opt-in with RECOMP_D3D_PRESENT=1; anything that fails falls back to GDI.
+ * Enabled by an overlay or RECOMP_D3D_PRESENT=1; failure falls back to GDI.
  * Linear filtering, RECOMP_PRESENT_FILTER=point for sharp pixels;
  * RECOMP_PRESENT_VSYNC=0 presents without waiting for the display, as the
  * SDL window does.
@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gpu_present.h"
+#include "fb_overlay.h"
 
 static ID3D11Device             *s_dev;
 static ID3D11DeviceContext      *s_ctx;
@@ -39,6 +40,18 @@ static HWND                      s_hwnd;
 static uint32_t                  s_w, s_h;      /* frame size */
 static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
 static int                       s_vsync = 1;
+static const xbox_fb_overlay     *s_fb_overlay;
+
+void xbox_FramebufferSetOverlay(const xbox_fb_overlay *overlay)
+{
+    s_fb_overlay = overlay;
+}
+
+int gpu_present_overlay_event(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    return gpu_present_active() && s_fb_overlay && s_fb_overlay->event &&
+           s_fb_overlay->event(hwnd, msg, wparam, lparam);
+}
 
 /* A triangle covering the viewport, from the vertex id; uv 0..1. */
 static const char s_hlsl[] =
@@ -53,7 +66,7 @@ int gpu_present_enabled(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_D3D_PRESENT");
-        on = e && *e && *e != '0';
+        on = e && *e ? *e != '0' : s_fb_overlay != NULL;
     }
     return on;
 }
@@ -187,7 +200,8 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
  * is off, and Present does not wait for vsync then -- the caller must pace
  * itself instead of spinning. The pixels are read before this returns. */
 int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height,
-                      uint32_t aspect_w, uint32_t aspect_h)
+                      uint32_t aspect_w, uint32_t aspect_h,
+                      void (*toggle_fullscreen)(HWND))
 {
     static const float black[4] = {0, 0, 0, 1};
     D3D11_VIEWPORT vp;
@@ -234,6 +248,8 @@ int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height,
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    if (s_fb_overlay && s_fb_overlay->draw)
+        s_fb_overlay->draw(s_hwnd, s_dev, s_ctx, &s_vsync, toggle_fullscreen);
     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
      * the caller keeps its own 16 ms sleep instead of spinning a core. */
     return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
@@ -241,6 +257,8 @@ int gpu_present_frame(const uint32_t *pixels, uint32_t width, uint32_t height,
 
 void gpu_present_shutdown(void)
 {
+    if (s_dev && s_fb_overlay && s_fb_overlay->shutdown)
+        s_fb_overlay->shutdown();
     if (s_ps)    { ID3D11PixelShader_Release(s_ps);           s_ps = NULL; }
     if (s_vs)    { ID3D11VertexShader_Release(s_vs);          s_vs = NULL; }
     if (s_samp)  { ID3D11SamplerState_Release(s_samp);        s_samp = NULL; }

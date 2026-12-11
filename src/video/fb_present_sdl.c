@@ -49,6 +49,14 @@
 #include "video_player.h"
 #include "pvideo_scanout.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+#include "fb_overlay.h"
+
+static const xbox_fb_overlay *s_fb_overlay;
+
+void xbox_FramebufferSetOverlay(const xbox_fb_overlay *overlay)
+{
+    s_fb_overlay = overlay;
+}
 #include "xinput_xbox.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -512,7 +520,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             do {
                 /* Keys for the pad stand-in, and the window events that
                  * release them; it only reads the event. */
-                xbox_InputSdlEvent(&ev);
+                if (!s_fb_overlay || !s_fb_overlay->event || !s_fb_overlay->event(&ev))
+                    xbox_InputSdlEvent(&ev);
                 if (ev.type == SDL_QUIT)
                     quit = 1;
                 else if (ev.type == s_guest_done_event)
@@ -597,6 +606,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_RenderClear(ren);
             if (tex)
                 SDL_RenderCopy(ren, tex, NULL, has_overlay ? &movie_rect : NULL);
+            if (s_fb_overlay && s_fb_overlay->draw)
+                s_fb_overlay->draw(ren);
             SDL_RenderPresent(ren);
         }
 
@@ -631,6 +642,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     free(s_pvideo_rgb);
     s_pvideo_rgb = NULL;
     s_pvideo_bank = -1;
+    if (s_fb_overlay && s_fb_overlay->shutdown)
+        s_fb_overlay->shutdown();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     if (quit)

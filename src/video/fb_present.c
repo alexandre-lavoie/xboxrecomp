@@ -11,8 +11,8 @@
  * whatever the guest actually wrote, so the fewer stages between guest memory
  * and the screen the better -- and it must keep working while the D3D8 layer
  * is busy with something else, such as the FMV player's own window.
- * RECOMP_D3D_PRESENT=1 shows the same frames through a D3D11 swap chain of
- * the window's own instead (gpu_present.c): scaled on the GPU, vsync-paced.
+ * RECOMP_D3D_PRESENT=1 or an installed overlay selects the window's D3D11
+ * swap chain instead (gpu_present.c): scaled on the GPU, vsync-paced.
  *
  * The window opens at RECOMP_WINDOW_SCALE times the frame (default 2, made
  * smaller until it fits the desktop) and can be resized; the frame is
@@ -369,6 +369,8 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    if (gpu_present_overlay_event(h, m, w, l))
+        return m == WM_XBUTTONDOWN || m == WM_XBUTTONUP ? TRUE : 0;
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
@@ -579,7 +581,8 @@ static int fb_show(HWND hwnd, HDC hdc, BITMAPINFO *bi, const uint32_t *pixels,
                    unsigned width, unsigned height, unsigned display_h)
 {
     if (gpu_present_active()) {
-        int paced = gpu_present_frame(pixels, width, height, s_fb_width, display_h);
+        int paced = gpu_present_frame(pixels, width, height, s_fb_width, display_h,
+                                      fb_toggle_fullscreen);
         if (gpu_present_active())
             return paced;
     }
