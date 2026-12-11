@@ -2,8 +2,8 @@
 #
 # Exports up to three JSON files into an output directory:
 #   functions.json   - every function: address/name/signature/calling_convention/
-#                       param_count/is_thunk/namespace
-#   symbols.json      - symbol table: address/name/type/namespace/source
+#                       param_count/is_thunk/namespace/class
+#   symbols.json      - symbol table: address/name/type/namespace/class/source
 #   decompiled.json   - per-function decompiled C (OPTIONAL, bounded)
 #
 # This is a Jython (Python 2.7) GhidraScript. Run via analyzeHeadless -postScript.
@@ -26,7 +26,7 @@
 import json
 import os
 
-from ghidra.program.model.symbol import SourceType, SymbolType
+from ghidra.program.model.symbol import SymbolType
 from ghidra.app.decompiler import DecompInterface
 from ghidra.util.task import ConsoleTaskMonitor
 
@@ -39,17 +39,32 @@ def hexaddr(addr):
         return str(addr)
 
 
-def get_namespace_str(symbol_or_func):
+def get_scope(symbol_or_func):
+    """Return the outermost namespace and nearest enclosing Ghidra class."""
     try:
         ns = symbol_or_func.getParentNamespace()
-        if ns is None:
-            return ""
-        name = ns.getName(True)  # fully qualified
-        if name in ("Global", None):
-            return ""
-        return name
+        namespace, class_name = "", ""
+        while ns is not None and not ns.isGlobal():
+            scope_type = ns.getSymbol().getSymbolType()
+            if scope_type == SymbolType.CLASS:
+                if not class_name:
+                    class_name = ns.getName()
+                # Only namespaces outside the class belong in the namespace field.
+                namespace = ""
+            elif scope_type in (SymbolType.NAMESPACE, SymbolType.LIBRARY):
+                namespace = ns.getName()
+            ns = ns.getParentNamespace()
+        return namespace, class_name
     except Exception:
-        return ""
+        return "", ""
+
+
+def qualified_function_name(name, class_name):
+    if class_name:
+        prefix = class_name + "::"
+        if not name.startswith(prefix):
+            return prefix + name
+    return name
 
 
 def export_functions(program, out_dir):
@@ -74,14 +89,16 @@ def export_functions(program, out_dir):
                 pcount = f.getParameterCount()
             except Exception:
                 pcount = -1
+            namespace, class_name = get_scope(f)
             rec = {
                 "address": hexaddr(entry),
-                "name": f.getName(),
+                "name": qualified_function_name(f.getName(), class_name),
                 "signature": sig,
                 "calling_convention": cc if cc else "",
                 "param_count": pcount,
                 "is_thunk": bool(f.isThunk()),
-                "namespace": get_namespace_str(f),
+                "namespace": namespace,
+                "class": class_name,
             }
             out.append(rec)
             count += 1
@@ -97,17 +114,6 @@ def export_functions(program, out_dir):
     return count
 
 
-SYMTYPE_NAMES = {}
-
-
-def symbol_type_name(sym):
-    try:
-        st = sym.getSymbolType()
-        return str(st)  # e.g. "Function", "Label", "Class", "Parameter", ...
-    except Exception:
-        return "Unknown"
-
-
 def export_symbols(program, out_dir):
     st = program.getSymbolTable()
     it = st.getAllSymbols(True)  # include dynamic? True = include primary; iterate all
@@ -118,11 +124,17 @@ def export_symbols(program, out_dir):
             addr = sym.getAddress()
             if addr is None:
                 continue
+            namespace, class_name = get_scope(sym)
+            name = sym.getName()
+            sym_type = sym.getSymbolType()
+            if sym_type == SymbolType.FUNCTION:
+                name = qualified_function_name(name, class_name)
             rec = {
                 "address": hexaddr(addr),
-                "name": sym.getName(),
-                "type": symbol_type_name(sym),
-                "namespace": get_namespace_str(sym),
+                "name": name,
+                "type": str(sym_type),
+                "namespace": namespace,
+                "class": class_name,
                 "source": str(sym.getSource()),  # USER_DEFINED, IMPORTED, ANALYSIS, DEFAULT
                 "primary": bool(sym.isPrimary()),
             }
@@ -213,10 +225,12 @@ def export_decompiled(program, out_dir, limit, timeout_secs):
         entry = hexaddr(f.getEntryPoint())
         if entry in done:
             continue
+        _, class_name = get_scope(f)
+        name = qualified_function_name(f.getName(), class_name)
         if f.isThunk():
             # Thunks decompile to trivial bodies; still record cheaply.
             done.add(entry)
-            batch.append({"address": entry, "name": f.getName(),
+            batch.append({"address": entry, "name": name,
                           "decompiled_c": "/* thunk */"})
             processed += 1
             continue
@@ -230,12 +244,12 @@ def export_decompiled(program, out_dir, limit, timeout_secs):
             if not c:
                 c = "/* decompile failed: %s */" % (
                     res.getErrorMessage() if res is not None else "no result")
-            batch.append({"address": entry, "name": f.getName(),
+            batch.append({"address": entry, "name": name,
                           "decompiled_c": c})
             done.add(entry)
             processed += 1
         except Exception as e:
-            batch.append({"address": entry, "name": f.getName(),
+            batch.append({"address": entry, "name": name,
                           "decompiled_c": "/* exception: %s */" % str(e)})
             done.add(entry)
             processed += 1

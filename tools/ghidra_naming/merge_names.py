@@ -252,13 +252,19 @@ def build_map(export_dir):
     chosen = {}          # addr -> dict(name, bucket, raw)
     bucket_counts = {}
 
-    def consider(addr, raw_name, sym_type, namespace, source):
-        if is_placeholder(raw_name):
+    def consider(addr, raw_name, sym_type, namespace, source, class_name):
+        # Check the leaf so a class prefix cannot turn a placeholder into a name.
+        leaf = raw_name
+        if class_name and (sym_type or "").lower() == "function":
+            prefix = class_name + "::"
+            if raw_name and raw_name.startswith(prefix):
+                leaf = raw_name[len(prefix):]
+        if is_placeholder(leaf):
             return
         clean = sanitize(raw_name)
         if not clean:
             return
-        bucket = classify(raw_name, sym_type, namespace, source)
+        bucket = classify(leaf, sym_type, namespace or class_name, source)
         prev = chosen.get(addr)
         # Priority: fidb/library > demangled > rtti > symbol.
         prio = {"fidb/library": 0, "demangled": 1, "rtti": 2, "symbol": 3}
@@ -274,7 +280,8 @@ def build_map(export_dir):
             # through the symbol table. Ghidra's function export has no such
             # field, so it keeps the old behaviour.
             consider(addr, f.get("name"), "Function",
-                     f.get("namespace", ""), f.get("source") or "ANALYSIS")
+                     f.get("namespace", ""), f.get("source") or "ANALYSIS",
+                     f.get("class", ""))
 
     # Then symbols (covers labels promoted to data/functions, RTTI, demangled).
     if syms:
@@ -287,7 +294,7 @@ def build_map(export_dir):
                 continue
             addr = norm_addr(s.get("address"))
             consider(addr, s.get("name"), s.get("type"),
-                     s.get("namespace", ""), s.get("source"))
+                     s.get("namespace", ""), s.get("source"), s.get("class", ""))
 
     # Resolve identifier collisions: same final name on different addrs.
     seen_names = {}

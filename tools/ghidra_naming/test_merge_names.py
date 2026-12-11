@@ -63,9 +63,31 @@ def test_ida_autonames_leave_nothing_behind():
         assert final == {"0x00014C60": "CSound_Play"}
 
 
+def test_class_prefixed_names_are_kept_but_placeholders_are_dropped():
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "functions.json"), "w") as f:
+            json.dump([
+                {"address": "0x10000", "name": "FileNode::parse_label",
+                 "namespace": "Vicious", "class": "FileNode"},
+                {"address": "0x10010", "name": "FileNode::FUN_00010010",
+                 "namespace": "Vicious", "class": "FileNode"},
+            ], f)
+        with open(os.path.join(d, "symbols.json"), "w") as f:
+            json.dump([
+                {"address": "0x10020", "name": "FileNode::load",
+                 "class": "FileNode", "type": "Function"},
+                {"address": "0x10030", "name": "FileNode::FUN_00010030",
+                 "class": "FileNode", "type": "Function"},
+            ], f)
+        final, _, _ = merge_names.build_map(d)
+        assert final == {"0x00010000": "FileNode_parse_label",
+                         "0x00010020": "FileNode_load"}
+
+
 if __name__ == "__main__":
     for fn in (test_placeholders_dropped, test_real_names_kept,
                test_flirt_library_outranks_a_plain_symbol,
-               test_ida_autonames_leave_nothing_behind):
+               test_ida_autonames_leave_nothing_behind,
+               test_class_prefixed_names_are_kept_but_placeholders_are_dropped):
         fn()
         print("ok ", fn.__name__)

@@ -157,12 +157,18 @@ Log: `work/analyze.log`.
 ## Outputs
 
 - `export/functions.json` — every function:
-  `{address, name, signature, calling_convention, param_count, is_thunk, namespace}`
+  `{address, name, signature, calling_convention, param_count, is_thunk, namespace, class}`
 - `export/symbols.json` — symbol table:
-  `{address, name, type, namespace, source, primary}`
+  `{address, name, type, namespace, class, source, primary}`
 - `export/decompiled.json` — per-function decompiled C (when enabled):
   `{address, name, decompiled_c}`; `decompiled_progress.json` tracks resume state.
 - `ghidra_names.json` — `{ "0x00352560": "name", ... }`, **meaningful names only**.
+
+`namespace` is the outermost namespace, excluding the class. `class` is the
+nearest enclosing Ghidra class. Either field is `""` when absent. For example,
+`Vicious::FileNode::parse_label` exports as `namespace: "Vicious"`,
+`class: "FileNode"`, and `name: "FileNode::parse_label"`. Functions without a
+class keep their original names. The merged C identifier is `FileNode_parse_label`.
 
 ## merge_names.py
 
