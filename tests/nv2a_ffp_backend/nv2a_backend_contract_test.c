@@ -213,6 +213,8 @@ int main(void)
         nv2a_backend_fixture_bind(&first),
         nv2a_backend_fixture_present_sync);
 
+    method(0x0200, (12u << 16) | 2u);
+    method(0x0204, (5u << 16) | 3u);
     method(0x1D90, 0xFF102030u);
     method(0x1D94, 0xF0);
     draw_triangle();
@@ -231,8 +233,10 @@ int main(void)
 
     CHECK(first.events[0].type == NV2A_BACKEND_FIXTURE_CLEAR);
     CHECK(first.events[0].surface.color_va == COLOR_AT);
-    CHECK(first.events[0].surface.width == 16);
-    CHECK(first.events[0].surface.height == 8);
+    CHECK(first.events[0].surface.width == 12);
+    CHECK(first.events[0].surface.height == 5);
+    CHECK(first.events[0].surface.clip_x == 2);
+    CHECK(first.events[0].surface.clip_y == 3);
     CHECK(first.events[0].surface.pitch == 64);
     CHECK(first.events[0].surface.bytes_per_pixel == 4);
     CHECK(first.events[0].surface.aa_sx == 1);
@@ -241,6 +245,8 @@ int main(void)
     CHECK(first.events[0].clear_argb == 0xFF102030u);
 
     CHECK(first.events[1].type == NV2A_BACKEND_FIXTURE_DRAW);
+    CHECK(first.events[1].surface.clip_x == 2);
+    CHECK(first.events[1].surface.clip_y == 3);
     CHECK(first.events[1].count == 3);
     CHECK(!first.events[1].textured);
     CHECK(near(first.events[1].vertices[0].x, 0));
